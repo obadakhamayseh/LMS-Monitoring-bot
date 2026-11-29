@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from typing import Any
@@ -12,6 +13,7 @@ from telegram.ext import ContextTypes, ConversationHandler
 
 import database as db
 from handlers.common import (
+    STATE_COOKIE,
     STATE_LOGIN_PASS,
     STATE_LOGIN_USER,
     _back_kb,
@@ -228,7 +230,29 @@ async def login_got_pass(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                 logger.debug("Could not edit login-success message: %s", exc)
         else:
             err_detail = scraper.error_message or "تحقق من رقم الطالب وكلمة المرور وحاول مجدداً."
+            is_waf = bool(
+                getattr(scraper, "waf_blocked", False)
+                or "CAPTCHA" in (err_detail or "")
+                or "جدار حماية" in (err_detail or "")
+            )
             await _run_blocking(scraper.close)
+
+            fail_buttons: list[list[InlineKeyboardButton]] = []
+            if is_waf:
+                fail_buttons.append([
+                    InlineKeyboardButton("🍪 ربط الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")
+                ])
+            fail_buttons.append([
+                InlineKeyboardButton("🔄 إعادة المحاولة", callback_data="login_start"),
+                InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu"),
+            ])
+
+            waf_hint = (
+                "\n\n💡 <b>الحل الفوري:</b> اضغط على زر (🍪 ربط الجلسة بالكوكيز) بالأسفل لربط جلستك مباشرة عبر كوكيز المتصفح وتجاوز الـ CAPTCHA نهائياً دون الحاجة لتسجيل الدخول من السيرفر."
+                if is_waf
+                else ""
+            )
+
             try:
                 await safe_edit_message_text_html(
                     tg_bot,
@@ -236,13 +260,11 @@ async def login_got_pass(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                     message_id=ctx.user_data.get("login_msg_id"),
                     text=(
                         "❌ <b>فشل تسجيل الدخول!</b>\n\n"
-                        f"📌 <b>السبب:</b> {escape_html(err_detail)}\n\n"
+                        f"📌 <b>السبب:</b> {escape_html(err_detail)}"
+                        f"{waf_hint}\n\n"
                         "يرجى التأكد من البيانات والمحاولة مجدداً."
                     ),
-                    reply_markup=InlineKeyboardMarkup([[
-                        InlineKeyboardButton("🔄 إعادة المحاولة", callback_data="login_start"),
-                        InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu"),
-                    ]]),
+                    reply_markup=InlineKeyboardMarkup(fail_buttons),
                     on_forbidden=_on_telegram_forbidden,
                 )
             except Exception as exc:
@@ -383,63 +405,161 @@ async def cmd_unlink(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     return ConversationHandler.END
 
 
-async def cmd_cookie(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
-    """Allow owner to directly import or refresh active MoodleSession cookie (bypasses login WAF)."""
-    if not _is_owner(update):
-        return await _reject_unauthorized(update)
+def parse_cookie_input(raw_input: str) -> dict[str, str]:
+    """Parse pasted cookie string, header, or JSON into a dict of cookie name -> value."""
+    text = (raw_input or "").strip()
+    if not text:
+        return {}
+
+    # 1. Try JSON (e.g. from Cookie-Editor / EditThisCookie extensions)
+    if (text.startswith("[") and text.endswith("]")) or (text.startswith("{") and text.endswith("}")):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                res: dict[str, str] = {}
+                for item in parsed:
+                    if isinstance(item, dict) and "name" in item and "value" in item:
+                        k = str(item["name"]).strip()
+                        v = str(item["value"]).strip()
+                        if k and v:
+                            res[k] = v
+                if any(k.lower() == "moodlesession" for k in res):
+                    return res
+            elif isinstance(parsed, dict):
+                res = {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(k).strip() and str(v).strip()}
+                if any(k.lower() == "moodlesession" for k in res):
+                    return res
+        except Exception:
+            pass
+
+    # 2. Strip 'Cookie:' header prefix if user copied raw HTTP header
+    if text.lower().startswith("cookie:"):
+        text = text[7:].strip()
+
+    # 3. Look for key=value pairs (standard HTTP cookie format separated by semicolons/newlines)
+    pairs = re.findall(r"([A-Za-z0-9_.-]+)\s*=\s*([^;,\r\n\t]+)", text)
+    if pairs:
+        cookie_dict: dict[str, str] = {}
+        for k, v in pairs:
+            clean_k = k.strip()
+            clean_v = v.strip().strip('"').strip("'")
+            if clean_k and clean_v:
+                cookie_dict[clean_k] = clean_v
+        if cookie_dict:
+            return cookie_dict
+
+    # 4. Bare token check (user pasted only the value of MoodleSession)
+    bare = text.strip().strip('"').strip("'")
+    if len(bare) >= 8 and re.match(r"^[A-Za-z0-9_.-]+$", bare):
+        return {"MoodleSession": bare}
+
+    return {}
+
+
+def _cookie_cancel_buttons() -> list[list[InlineKeyboardButton]]:
+    return [
+        [
+            InlineKeyboardButton("❌ إلغاء", callback_data="cancel_conv"),
+            InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu"),
+        ]
+    ]
+
+
+def _cookie_success_buttons() -> list[list[InlineKeyboardButton]]:
+    return [
+        [
+            InlineKeyboardButton("📚 موادي المراقَبة", callback_data="my_courses"),
+            InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu"),
+        ]
+    ]
+
+
+def _cookie_fail_buttons() -> list[list[InlineKeyboardButton]]:
+    return [
+        [
+            InlineKeyboardButton("🔄 إعادة المحاولة", callback_data="cookie_start"),
+            InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu"),
+        ]
+    ]
+
+
+async def _apply_and_verify_cookies(
+    update: Update,
+    ctx: ContextTypes.DEFAULT_TYPE,
+    raw_cookie_input: str,
+    target_msg: Any = None,
+) -> int:
     tid = update.effective_user.id
     user = await _run_blocking(db.get_user, tid)
-
-    args = ctx.args or []
     send_fn = resolve_hook("_send", _send, _DEFAULT_SEND)
-    if not args:
-        await send_fn(
-            update.message,
-            "🍪 <b>ربط جلسة Moodle بالكوكيز (حل جدار الحماية WAF المباشر)</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            "إذا واجهت تحقق الـ CAPTCHA على السيرفر، يمكنك تسجيل الدخول من متصفحك ونسخ قيمة الكوكيز مباشرة:\n\n"
-            "1️⃣ افتح موقع LMS في متصفحك وسجّل دخولك بشكل طبيعي.\n"
-            "2️⃣ انسخ قيمة الكوكيز <code>MoodleSession</code> من إعدادات المتصفح أو أدوات المطور (F12).\n"
-            "3️⃣ أرسل الأمر للبوت كالتالي:\n"
-            "<code>/cookie &lt;قيمة_الكوكيز&gt;</code>\n\n"
-            "💡 سيتولى البوت بعد ذلك إبقاء جلستك نشطة تلقائياً دون الحاجة لتسجيل الدخول مجدداً.",
-            _back_kb("main_menu"),
-        )
-        return ConversationHandler.END
 
-    raw_cookie = args[0].strip().strip('"').strip("'")
-    if len(raw_cookie) < 10 or not re.match(r"^[A-Za-z0-9_-]+$", raw_cookie):
-        await send_fn(
-            update.message,
-            "❌ <b>صيغة الكوكيز غير صحيحة!</b>\n\nيجب أن يتكون رمز <code>MoodleSession</code> من أحرف وأرقام فقط.",
-            _back_kb("main_menu"),
-        )
-        return ConversationHandler.END
+    cookies = parse_cookie_input(raw_cookie_input)
+    ms_key = next((k for k in cookies if k.lower() == "moodlesession"), None)
+    if ms_key and ms_key != "MoodleSession":
+        cookies["MoodleSession"] = cookies.pop(ms_key)
 
-    wait_msg = await update.message.reply_text("⏳ <b>جارٍ التحقق من صلاحية الجلسة وربطها...</b>", parse_mode="HTML")
+    cancel_btns = _cookie_cancel_buttons()
+    cancel_markup = InlineKeyboardMarkup(cancel_btns)
+
+    reply_target = update.message or update.effective_message
+
+    if not cookies or "MoodleSession" not in cookies:
+        err_text = (
+            "❌ <b>صيغة الكوكيز غير صحيحة أو غير مكتملة!</b>\n\n"
+            "لم يتم العثور على رمز <code>MoodleSession</code> صالح.\n"
+            "تأكد من نسخ قيمة الكوكيز من المتصفح، أو إرسال سطر الكوكيز كاملاً.\n\n"
+            "📌 <b>مثال:</b> <code>MoodleSession=abc123xyz...</code> أو إرسال الرمز مباشرة."
+        )
+        if target_msg and hasattr(target_msg, "edit_text"):
+            try:
+                await target_msg.edit_text(err_text, reply_markup=cancel_markup, parse_mode="HTML")
+            except Exception:
+                await send_fn(reply_target, err_text, cancel_btns)
+        else:
+            await send_fn(reply_target, err_text, cancel_btns)
+        return STATE_COOKIE
+
+    wait_text = "⏳ <b>جارٍ التحقق من صلاحية الجلسة ومطابقتها مع موقع الجامعة...</b>"
+    if target_msg and hasattr(target_msg, "edit_text"):
+        try:
+            wait_msg = target_msg
+            await wait_msg.edit_text(wait_text, parse_mode="HTML")
+        except Exception:
+            wait_msg = await reply_target.reply_text(wait_text, parse_mode="HTML")
+    else:
+        wait_msg = await reply_target.reply_text(wait_text, parse_mode="HTML")
 
     username = user.get("lms_username", "") if user else ""
     password = user.get("lms_password", "") if user else ""
     scraper_cls = resolve_hook("LMSScraper", LMSScraper, _DEFAULT_LMS_SCRAPER)
     scraper = scraper_cls(username, password)
-    scraper.session.cookies.set("MoodleSession", raw_cookie, domain="mulms.mutah.edu.jo", path="/")
+
+    for c_name, c_val in cookies.items():
+        scraper.session.cookies.set(c_name, c_val, domain="mulms.mutah.edu.jo", path="/")
 
     ok = await _run_blocking(scraper.keep_session_alive)
     if not ok:
+        fail_btns = _cookie_fail_buttons()
+        fail_markup = InlineKeyboardMarkup(fail_btns)
+        fail_text = (
+            "❌ <b>فشل التحقق من الكوكيز!</b>\n\n"
+            "يبدو أن الجلسة منتهية الصلاحية أو أن المتصفح سجّل الخروج.\n\n"
+            "📌 <b>الحل:</b> افتح موقع الجامعة في متصفحك وتأكد من الدخول لحسابك، ثم انسخ كود <code>MoodleSession</code> الجديد وأعد المحاولة."
+        )
         try:
-            await wait_msg.edit_text(
-                "❌ <b>فشل التحقق من الكوكيز!</b>\n\n"
-                "يبدو أن الجلسة منتهية الصلاحية أو أن الرمز غير صحيح. تأكد من نسخ قيمة <code>MoodleSession</code> بعد تسجيل الدخول مباشرة في المتصفح.",
-                parse_mode="HTML",
-            )
+            await wait_msg.edit_text(fail_text, reply_markup=fail_markup, parse_mode="HTML")
         except Exception:
-            pass
+            await send_fn(reply_target, fail_text, fail_btns)
         scraper.close()
         return ConversationHandler.END
 
     state = scraper.export_session_state()
     await _run_blocking(db.save_lms_session, tid, state)
     if user:
+        await _run_blocking(db.set_monitoring, tid, True)
+    else:
+        u_name = scraper.username or (f"student_{scraper.user_id}" if scraper.user_id else "student")
+        await _run_blocking(db.save_user, tid, u_name, "", scraper.user_id, scraper.full_name)
         await _run_blocking(db.set_monitoring, tid, True)
 
     engine = get_engine(ctx)
@@ -450,16 +570,73 @@ async def cmd_cookie(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         scraper.close()
 
     full_name = escape_html(scraper.full_name or (user.get("full_name") if user else "") or "الطالب")
+    success_btns = _cookie_success_buttons()
+    success_markup = InlineKeyboardMarkup(success_btns)
+    success_text = (
+        f"✅ <b>تم استيراد الجلسة وتجاوز جدار الحماية بنجاح!</b>\n\n"
+        f"👤 مرحباً بك: <b>{full_name}</b>\n"
+        "🟢 أصبحت المراقبة نشطة الآن على السيرفر 24/7.\n"
+        "🔄 تم تفعيل التجديد التلقائي (Keepalive) كل 15 دقيقة لإبقاء الجلسة دافئة ومتصلة دائماً دون توقف."
+    )
     try:
-        await wait_msg.edit_text(
-            f"✅ <b>تم استيراد الجلسة بنجاح!</b>\n\n"
-            f"👤 مرحباً بك: <b>{full_name}</b>\n"
-            "🟢 تم تفعيل المراقبة الدائمة بنجاح، وسيتولى البوت إبقاء الجلسة نشطة ومراقبة الواجبات والكويزات على مدار الساعة.",
-            parse_mode="HTML",
-        )
+        await wait_msg.edit_text(success_text, reply_markup=success_markup, parse_mode="HTML")
     except Exception:
-        pass
+        await send_fn(reply_target, success_text, success_btns)
     return ConversationHandler.END
+
+
+async def cookie_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    """Prompt owner to paste their MoodleSession cookie to bypass login WAF challenges."""
+    if not _is_owner(update):
+        return await _reject_unauthorized(update)
+    q = update.callback_query
+    if q:
+        await q.answer()
+    send_fn = resolve_hook("_send", _send, _DEFAULT_SEND)
+    msg_target = q.message if q else (update.message or update.effective_message)
+
+    guide_text = (
+        "🍪 <b>ربط جلسة LMS بالكوكيز (تجاوز جدار الحماية WAF)</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "لتجاوز تحقق الـ CAPTCHA وتفعيل المراقبة الدائمة بدون توقف:\n\n"
+        "1️⃣ افتح متصفحك وسجّل دخولك في موقع الجامعة:\n"
+        "https://mulms.mutah.edu.jo\n\n"
+        "2️⃣ انسخ قيمة كوكيز <code>MoodleSession</code>:\n"
+        "• <b>الكمبيوتر:</b> اضغط F12 ⬅️ Application / Storage ⬅️ Cookies ⬅️ موقع الجامعة ⬅️ انسخ قيمة MoodleSession.\n"
+        "• <b>أو عبر إضافة للمتصفح:</b> مثل Cookie-Editor أو EditThisCookie (انسخ الرمز أو صدّر JSON).\n\n"
+        "3️⃣ <b>أرسل القيمة هنا مباشرة في المحادثة</b> كرسالة عادية.\n\n"
+        "💡 <i>سيتولى البوت بعد ذلك تجديد الجلسة تلقائياً كل 15 دقيقة لمنع انتهائها نهائياً!</i>"
+    )
+    cancel_btns = _cookie_cancel_buttons()
+    cancel_markup = InlineKeyboardMarkup(cancel_btns)
+
+    if q:
+        try:
+            await q.edit_message_text(guide_text, reply_markup=cancel_markup, parse_mode="HTML")
+        except Exception:
+            await send_fn(msg_target, guide_text, cancel_btns)
+    else:
+        await send_fn(msg_target, guide_text, cancel_btns)
+    return STATE_COOKIE
+
+
+async def cookie_got_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    """Handle text input containing MoodleSession cookie token or full header."""
+    if not _is_owner(update):
+        return await _reject_unauthorized(update)
+    raw_text = (update.message.text or "").strip()
+    return await _apply_and_verify_cookies(update, ctx, raw_text)
+
+
+async def cmd_cookie(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    """Allow owner to directly import or refresh active MoodleSession cookie (bypasses login WAF)."""
+    if not _is_owner(update):
+        return await _reject_unauthorized(update)
+    args = ctx.args or []
+    if args:
+        raw_text = " ".join(args).strip()
+        return await _apply_and_verify_cookies(update, ctx, raw_text)
+    return await cookie_start(update, ctx)
 
 
 async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:

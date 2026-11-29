@@ -21,6 +21,8 @@ from handlers.auth import (
     cmd_pair,
     cmd_start,
     cmd_unlink,
+    cookie_got_text,
+    cookie_start,
     handle_text,
     login_got_pass,
     login_got_user,
@@ -29,6 +31,7 @@ from handlers.auth import (
 from handlers.callbacks import fallback_callback, handle_callback
 from handlers.common import (
     STATE_ADD_COURSE,
+    STATE_COOKIE,
     STATE_LOGIN_PASS,
     STATE_LOGIN_USER,
     error_handler,
@@ -46,6 +49,8 @@ def register_handlers(app: Application) -> None:
         entry_points=[
             CallbackQueryHandler(login_start, pattern="^login_start$"),
             CallbackQueryHandler(add_course_start, pattern="^add_course_start$"),
+            CallbackQueryHandler(cookie_start, pattern="^cookie_start$"),
+            CommandHandler("cookie", cmd_cookie),
         ],
         states={
             STATE_LOGIN_USER: [
@@ -57,11 +62,15 @@ def register_handlers(app: Application) -> None:
             STATE_ADD_COURSE: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, add_course_got_id)
             ],
+            STATE_COOKIE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, cookie_got_text)
+            ],
         },
         fallbacks=[
             CommandHandler("start", cmd_start),
             CallbackQueryHandler(login_start, pattern="^login_start$"),
             CallbackQueryHandler(add_course_start, pattern="^add_course_start$"),
+            CallbackQueryHandler(cookie_start, pattern="^cookie_start$"),
             CallbackQueryHandler(cancel_conv, pattern="^cancel_conv$"),
             CallbackQueryHandler(fallback_callback),
         ],

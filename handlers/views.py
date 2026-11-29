@@ -701,6 +701,7 @@ async def _render_help(msg_obj: Any, edit: bool = False) -> None:
         "• /start — فتح القائمة الرئيسية\n"
         "• /courses — عرض المواد المراقَبة\n"
         "• /status — عرض حالة النظام والمراقبة\n"
+        "• /cookie — ربط الجلسة بالكوكيز وتجاوز جدار الحماية (WAF)\n"
         "• /pair أو /app — ربط تطبيق الهاتف (PWA)\n"
         "• /unlink — فصل جميع الأجهزة المرتبطة\n"
         "• /logout — تسجيل الخروج وحذف الجلسة\n"

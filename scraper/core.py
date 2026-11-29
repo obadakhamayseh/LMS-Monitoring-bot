@@ -342,7 +342,20 @@ class LMSScraper:
         try:
             resp = self.authenticated_get(resolve_lms_url("my/"), timeout=15)
             resp.raise_for_status()
-            return self.logged_in
+            soup = self._soup_from_response(resp)
+            resp_text = getattr(resp, "text", "") or ""
+            if self._check_logged_in(soup, resp_text):
+                with self._state_lock:
+                    self.logged_in = True
+                    self.session_expired = False
+                    self.waf_blocked = False
+                    self.last_fetch_ok = True
+                self._extract_user_info(soup, resp_text)
+                return True
+            with self._state_lock:
+                self.logged_in = False
+                self.session_expired = True
+            return False
         except Exception as exc:
             with self._state_lock:
                 self.last_fetch_ok = False
@@ -662,14 +675,14 @@ class LMSScraper:
             if self.sesskey:
                 return self.sesskey
 
-        m = re.search(r'"sesskey"\s*:\s*"([A-Za-z0-9]+)"', raw_text)
+        m = re.search(r'["\']?sesskey["\']?\s*[:=]\s*["\']?([A-Za-z0-9]+)', raw_text)
         if m:
             self.sesskey = m.group(1)
             return self.sesskey
         return self.sesskey
 
     def _extract_user_info(self, soup: BeautifulSoup, html_text: str = "") -> None:
-        self._extract_sesskey(html_text or soup)
+        self._extract_sesskey(soup or html_text)
         body = soup.find("body")
         if body and not self.user_id:
             uid = body.get("data-userid")

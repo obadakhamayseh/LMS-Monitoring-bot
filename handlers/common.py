@@ -34,7 +34,8 @@ MAX_CHECK_INTERVAL = 1440
     STATE_LOGIN_USER,
     STATE_LOGIN_PASS,
     STATE_ADD_COURSE,
-) = range(3)
+    STATE_COOKIE,
+) = range(4)
 
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
 _ENGINE: Any = None
@@ -189,6 +190,7 @@ def _main_kb(user: Any = None) -> list[list[InlineKeyboardButton]]:
     if not user:
         return [
             [InlineKeyboardButton("🔑 تسجيل الدخول إلى LMS", callback_data="login_start")],
+            [InlineKeyboardButton("🍪 ربط الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")],
         ]
     is_mon = user.get("is_monitoring", 0) if isinstance(user, dict) else False
     mon_btn = (

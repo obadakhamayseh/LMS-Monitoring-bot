@@ -289,3 +289,122 @@ def test_cmd_cookie_import_and_activation(isolated_db: Path, monkeypatch: pytest
     user = db.get_user(owner_id)
     assert user["is_monitoring"] == 1
 
+
+def test_parse_cookie_input_formats() -> None:
+    from handlers.auth import parse_cookie_input
+
+    # 1. Bare token
+    bare = parse_cookie_input("b4u5d8f921ks8374")
+    assert bare == {"MoodleSession": "b4u5d8f921ks8374"}
+
+    # 2. Key=value
+    kv = parse_cookie_input("MoodleSession=b4u5d8f921ks8374")
+    assert kv == {"MoodleSession": "b4u5d8f921ks8374"}
+
+    # 3. Header with multiple cookies (including WAF cookies)
+    hdr = parse_cookie_input("MoodleSession=b4u5; BNIS_vid=xyz; BNES_MoodleSession=abc")
+    assert hdr.get("MoodleSession") == "b4u5"
+    assert hdr.get("BNIS_vid") == "xyz"
+    assert hdr.get("BNES_MoodleSession") == "abc"
+
+    # 4. JSON array from extensions
+    js = parse_cookie_input('[{"name": "MoodleSession", "value": "val123"}, {"name": "BNIS_vid", "value": "waf1"}]')
+    assert js.get("MoodleSession") == "val123"
+    assert js.get("BNIS_vid") == "waf1"
+
+    # 5. Invalid
+    assert parse_cookie_input("invalid token") == {}
+    assert parse_cookie_input("") == {}
+
+
+def test_scraper_keep_session_alive_sets_logged_in_on_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lms_scraper import LMSScraper
+
+    sc = LMSScraper("stu_test", "pw_test")
+    assert sc.logged_in is False
+
+    class FakeResponse:
+        status_code = 200
+        headers = {"Content-Type": "text/html; charset=utf-8"}
+        text = """
+        <html>
+          <body data-userid="999">
+            <span class="usertext">Student Test Name</span>
+            <a href="https://mulms.mutah.edu.jo/login/logout.php?sesskey=sk12345678">خروج</a>
+          </body>
+        </html>
+        """
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(sc, "authenticated_get", MagicMock(return_value=FakeResponse()))
+
+    result = sc.keep_session_alive()
+    assert result is True
+    assert sc.logged_in is True
+    assert sc.user_id == "999"
+    assert sc.sesskey == "sk12345678"
+    assert sc.full_name == "Student Test Name"
+
+
+def test_cookie_interactive_flow(isolated_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from handlers.auth import cookie_start, cookie_got_text
+    from handlers.common import STATE_COOKIE
+    from telegram.ext import ConversationHandler
+    import config
+
+    owner_id = int(config.OWNER_TELEGRAM_ID)
+    db.save_user(owner_id, "20240001", "pass", "42", "Student Ali")
+
+    keepalive_mock = MagicMock(return_value=True)
+    monkeypatch.setattr(LMSScraper, "keep_session_alive", keepalive_mock)
+
+    async def _run():
+        # Test cookie_start
+        update_start = MagicMock()
+        update_start.effective_user.id = owner_id
+        update_start.callback_query = None
+        fut_send = asyncio.Future()
+        fut_send.set_result(None)
+        mock_msg_start = MagicMock()
+        mock_msg_start.reply_text = MagicMock(return_value=fut_send)
+        update_start.message = mock_msg_start
+        update_start.effective_message = mock_msg_start
+
+        ctx = MagicMock()
+        state = await cookie_start(update_start, ctx)
+        assert state == STATE_COOKIE
+
+        # Test cookie_got_text with valid cookie header
+        update_text = MagicMock()
+        update_text.effective_user.id = owner_id
+        mock_msg_text = MagicMock()
+        mock_msg_text.text = "MoodleSession=flow_cookie_789; BNIS_vid=flow_waf_1"
+        fut_wait = asyncio.Future()
+        mock_wait = MagicMock()
+        fut_edit = asyncio.Future()
+        fut_edit.set_result(None)
+        mock_wait.edit_text = MagicMock(return_value=fut_edit)
+        fut_wait.set_result(mock_wait)
+        mock_msg_text.reply_text = MagicMock(return_value=fut_wait)
+        update_text.message = mock_msg_text
+        update_text.effective_message = mock_msg_text
+
+        engine = MonitorEngine(MagicMock())
+        fut_resume = asyncio.Future()
+        fut_resume.set_result(None)
+        engine.resume_user = MagicMock(return_value=fut_resume)
+        monkeypatch.setattr("handlers.auth.get_engine", lambda c=None: engine)
+
+        end_state = await cookie_got_text(update_text, ctx)
+        assert end_state == ConversationHandler.END
+
+    asyncio.run(_run())
+
+    saved = db.load_lms_session(owner_id)
+    assert saved is not None
+    cookie_names = [c["name"] for c in saved["cookies"]]
+    assert "MoodleSession" in cookie_names
+    assert "BNIS_vid" in cookie_names
+
+
