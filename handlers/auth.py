@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -379,6 +380,85 @@ async def cmd_unlink(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         f"🔌 تم فصل جميع أجهزة التطبيق ({n}). لإعادة الربط أرسل /app.",
         _back_kb("main_menu"),
     )
+    return ConversationHandler.END
+
+
+async def cmd_cookie(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    """Allow owner to directly import or refresh active MoodleSession cookie (bypasses login WAF)."""
+    if not _is_owner(update):
+        return await _reject_unauthorized(update)
+    tid = update.effective_user.id
+    user = await _run_blocking(db.get_user, tid)
+
+    args = ctx.args or []
+    send_fn = resolve_hook("_send", _send, _DEFAULT_SEND)
+    if not args:
+        await send_fn(
+            update.message,
+            "🍪 <b>ربط جلسة Moodle بالكوكيز (حل جدار الحماية WAF المباشر)</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "إذا واجهت تحقق الـ CAPTCHA على السيرفر، يمكنك تسجيل الدخول من متصفحك ونسخ قيمة الكوكيز مباشرة:\n\n"
+            "1️⃣ افتح موقع LMS في متصفحك وسجّل دخولك بشكل طبيعي.\n"
+            "2️⃣ انسخ قيمة الكوكيز <code>MoodleSession</code> من إعدادات المتصفح أو أدوات المطور (F12).\n"
+            "3️⃣ أرسل الأمر للبوت كالتالي:\n"
+            "<code>/cookie &lt;قيمة_الكوكيز&gt;</code>\n\n"
+            "💡 سيتولى البوت بعد ذلك إبقاء جلستك نشطة تلقائياً دون الحاجة لتسجيل الدخول مجدداً.",
+            _back_kb("main_menu"),
+        )
+        return ConversationHandler.END
+
+    raw_cookie = args[0].strip().strip('"').strip("'")
+    if len(raw_cookie) < 10 or not re.match(r"^[A-Za-z0-9_-]+$", raw_cookie):
+        await send_fn(
+            update.message,
+            "❌ <b>صيغة الكوكيز غير صحيحة!</b>\n\nيجب أن يتكون رمز <code>MoodleSession</code> من أحرف وأرقام فقط.",
+            _back_kb("main_menu"),
+        )
+        return ConversationHandler.END
+
+    wait_msg = await update.message.reply_text("⏳ <b>جارٍ التحقق من صلاحية الجلسة وربطها...</b>", parse_mode="HTML")
+
+    username = user.get("lms_username", "") if user else ""
+    password = user.get("lms_password", "") if user else ""
+    scraper_cls = resolve_hook("LMSScraper", LMSScraper, _DEFAULT_LMS_SCRAPER)
+    scraper = scraper_cls(username, password)
+    scraper.session.cookies.set("MoodleSession", raw_cookie, domain="mulms.mutah.edu.jo", path="/")
+
+    ok = await _run_blocking(scraper.keep_session_alive)
+    if not ok:
+        try:
+            await wait_msg.edit_text(
+                "❌ <b>فشل التحقق من الكوكيز!</b>\n\n"
+                "يبدو أن الجلسة منتهية الصلاحية أو أن الرمز غير صحيح. تأكد من نسخ قيمة <code>MoodleSession</code> بعد تسجيل الدخول مباشرة في المتصفح.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        scraper.close()
+        return ConversationHandler.END
+
+    state = scraper.export_session_state()
+    await _run_blocking(db.save_lms_session, tid, state)
+    if user:
+        await _run_blocking(db.set_monitoring, tid, True)
+
+    engine = get_engine(ctx)
+    if engine:
+        engine.reset_user_backoff(tid)
+        await engine.resume_user(tid, scraper)
+    else:
+        scraper.close()
+
+    full_name = escape_html(scraper.full_name or (user.get("full_name") if user else "") or "الطالب")
+    try:
+        await wait_msg.edit_text(
+            f"✅ <b>تم استيراد الجلسة بنجاح!</b>\n\n"
+            f"👤 مرحباً بك: <b>{full_name}</b>\n"
+            "🟢 تم تفعيل المراقبة الدائمة بنجاح، وسيتولى البوت إبقاء الجلسة نشطة ومراقبة الواجبات والكويزات على مدار الساعة.",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
     return ConversationHandler.END
 
 

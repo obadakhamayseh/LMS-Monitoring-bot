@@ -907,11 +907,49 @@ def save_user(telegram_id, lms_username, lms_password,
               CHECK_INTERVAL_MINUTES))
 
 
+def _resolve_and_heal_user_password(user: dict, db: DBContext) -> str:
+    """Safely decrypt user password; if legacy/unwrapped, auto-heal to enc:v1: in DB on the fly."""
+    stored_pwd = user.get("lms_password") or ""
+    if not stored_pwd:
+        return ""
+    if is_encrypted_v1(stored_pwd):
+        return decrypt_password(stored_pwd)
+
+    # Self-healing path: attempt legacy/unwrapped decryption
+    plain_pwd: Optional[str] = None
+    if is_legacy_fernet_token(stored_pwd):
+        try:
+            candidate = decrypt_legacy_password(stored_pwd)
+            if is_encrypted_v1(candidate):
+                plain_pwd = decrypt_password(candidate)
+            else:
+                plain_pwd = candidate
+        except Exception:
+            candidate_v1 = f"enc:v1:{stored_pwd}"
+            try:
+                plain_pwd = decrypt_password(candidate_v1)
+            except Exception:
+                plain_pwd = stored_pwd
+    else:
+        plain_pwd = stored_pwd
+
+    # Auto-heal the record in DB so future calls are instant
+    try:
+        new_cipher = encrypt_password(plain_pwd)
+        tid = user.get("telegram_id")
+        if tid:
+            db.execute("UPDATE users SET lms_password=? WHERE telegram_id=?", (new_cipher, tid))
+    except Exception as exc:
+        logger.debug("Password auto-heal DB update skipped: %s", exc)
+
+    return plain_pwd or ""
+
+
 def get_user(telegram_id):
     with DBContext() as db:
         user = db.fetchone("SELECT * FROM users WHERE telegram_id=?", (telegram_id,))
         if user and "lms_password" in user:
-            user["lms_password"] = decrypt_password(user["lms_password"])
+            user["lms_password"] = _resolve_and_heal_user_password(user, db)
         return user
 
 
@@ -920,7 +958,7 @@ def get_all_monitoring_users():
         users = db.fetchall("SELECT * FROM users WHERE is_monitoring=1")
         for user in users:
             if "lms_password" in user:
-                user["lms_password"] = decrypt_password(user["lms_password"])
+                user["lms_password"] = _resolve_and_heal_user_password(user, db)
         return users
 
 

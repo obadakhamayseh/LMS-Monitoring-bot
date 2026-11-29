@@ -16,6 +16,7 @@ from telegram.ext import (
 from handlers.auth import (
     cancel_conv,
     cmd_app,
+    cmd_cookie,
     cmd_logout,
     cmd_pair,
     cmd_start,
@@ -71,6 +72,7 @@ def register_handlers(app: Application) -> None:
     app.add_handler(conv_handler)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("courses", cmd_courses))
+    app.add_handler(CommandHandler("cookie", cmd_cookie))
     app.add_handler(CommandHandler("logout", cmd_logout))
     app.add_handler(CommandHandler("app", cmd_app))
     app.add_handler(CommandHandler("pair", cmd_pair))

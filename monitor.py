@@ -76,6 +76,8 @@ class MonitorEngine:
     TICK_BACKOFF_MAX = 300.0
     JOB_ID = "monitor_poll_tick"
     STALE_WATCHDOG_JOB_ID = "monitor_stale_watchdog"
+    KEEPALIVE_INTERVAL_SECONDS = 900
+    KEEPALIVE_JOB_ID = "monitor_session_keepalive"
 
     def __init__(self, bot: Bot, reminder_engine=None):
         self.bot = bot
@@ -284,6 +286,17 @@ class MonitorEngine:
             misfire_grace_time=self.MISFIRE_GRACE_TIME,
             replace_existing=True,
         )
+        scheduler.add_job(
+            self._scheduled_keepalive,
+            trigger="interval",
+            seconds=self.KEEPALIVE_INTERVAL_SECONDS,
+            id=self.KEEPALIVE_JOB_ID,
+            name="MonitorEngine session keepalive",
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=self.MISFIRE_GRACE_TIME,
+            replace_existing=True,
+        )
         scheduler.start()
         self._scheduler = scheduler
         get_observability().set_monitor_running(True)
@@ -358,6 +371,31 @@ class MonitorEngine:
         self._tick_backoff_until = time.monotonic() + delay
         get_observability().record_check_error(message)
         logger.error("%s (consecutive=%d; backing off %.1fs)", message, self._tick_error_count, delay)
+
+    async def _scheduled_keepalive(self) -> None:
+        """Lightweight background keepalive to keep Moodle sessions continuously warm (runs every 15m)."""
+        if not self._running:
+            return
+        users = await self._run_db(db.get_all_monitoring_users)
+        for user in users:
+            tid = int(user["telegram_id"])
+            with self._state_lock:
+                current = self._sessions.get(tid)
+            if not current or not getattr(current[2], "logged_in", False):
+                continue
+            scraper = current[2]
+            # Only ping if idle for more than 10 minutes
+            if time.monotonic() - getattr(scraper, "last_request_at", 0.0) >= 600:
+                lock = self._user_locks.setdefault(tid, asyncio.Lock())
+                async with lock:
+                    try:
+                        loop = asyncio.get_running_loop()
+                        ok = await loop.run_in_executor(None, scraper.keep_session_alive)
+                        if ok:
+                            logger.debug("Keepalive ping successful for user %s", tid)
+                            await self._persist_scraper_session_async(tid, scraper)
+                    except Exception as exc:
+                        logger.debug("Keepalive ping skipped for user %s: %s", tid, exc)
 
     async def _scheduled_stale_watchdog(self) -> None:
         if not self._running:

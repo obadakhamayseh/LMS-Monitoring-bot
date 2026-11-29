@@ -181,3 +181,111 @@ def test_webapp_open_scraper_reuses_persisted_session_without_login(
         assert scraper.session.cookies.get("MoodleSession") == "web_cookie"
     finally:
         scraper.close()
+
+
+def test_password_auto_healing_in_get_user(isolated_db: Path) -> None:
+    # Insert a user with legacy token (unprefixed) directly into DB
+    import base64
+    import hashlib
+    bot_token = os.environ["TELEGRAM_BOT_TOKEN"]
+    # Create legacy token with bot token
+    legacy_key = base64.urlsafe_b64encode(hashlib.sha256(bot_token.encode("utf-8")).digest())
+    legacy_token = Fernet(legacy_key).encrypt(b"my_plain_pass").decode("utf-8")
+
+    conn = sqlite3.connect(str(isolated_db))
+    try:
+        conn.execute(
+            "INSERT INTO users (telegram_id, lms_username, lms_password, is_monitoring) VALUES (?, ?, ?, ?)",
+            (555, "user555", legacy_token, 1),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # get_user must succeed and auto-heal the DB row
+    u = db.get_user(555)
+    assert u is not None
+    assert u["lms_password"] == "my_plain_pass"
+
+    # Verify the row in DB now has enc:v1: format
+    conn = sqlite3.connect(str(isolated_db))
+    try:
+        healed_raw = conn.execute("SELECT lms_password FROM users WHERE telegram_id=555").fetchone()[0]
+    finally:
+        conn.close()
+    assert healed_raw.startswith("enc:v1:")
+
+
+def test_monitor_engine_scheduled_keepalive(isolated_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db.save_user(888, "user888", "pass888", "888", "Student 888")
+    db.set_monitoring(888, True)
+
+    engine = MonitorEngine(MagicMock())
+    engine._running = True
+
+    mock_scraper = MagicMock()
+    mock_scraper.logged_in = True
+    mock_scraper.last_request_at = 0.0  # idle long enough (>600s)
+    mock_scraper.keep_session_alive = MagicMock(return_value=True)
+    mock_scraper.export_session_state = MagicMock(return_value={
+        "username": "user888",
+        "cookies": [{"name": "MoodleSession", "value": "fresh_keepalive_cookie", "domain": "mulms.mutah.edu.jo"}],
+    })
+
+    with engine._state_lock:
+        engine._sessions[888] = ("user888", "pass888", mock_scraper)
+
+    asyncio.run(engine._scheduled_keepalive())
+
+    assert mock_scraper.keep_session_alive.call_count == 1
+    # Verify session was persisted to DB
+    saved = db.load_lms_session(888)
+    assert saved is not None
+    assert saved["cookies"][0]["value"] == "fresh_keepalive_cookie"
+
+
+def test_cmd_cookie_import_and_activation(isolated_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from handlers.auth import cmd_cookie
+    import config
+
+    owner_id = int(config.OWNER_TELEGRAM_ID)
+    db.save_user(owner_id, "20240001", "pass", "42", "Student Ali")
+    db.set_monitoring(owner_id, False)
+
+    keepalive_mock = MagicMock(return_value=True)
+    monkeypatch.setattr(LMSScraper, "keep_session_alive", keepalive_mock)
+
+    async def _run():
+        update = MagicMock()
+        update.effective_user.id = owner_id
+        future_msg = asyncio.Future()
+        mock_wait_msg = MagicMock()
+        future_edit = asyncio.Future()
+        future_edit.set_result(None)
+        mock_wait_msg.edit_text = MagicMock(return_value=future_edit)
+        future_msg.set_result(mock_wait_msg)
+        update.message.reply_text = MagicMock(return_value=future_msg)
+
+        ctx = MagicMock()
+        ctx.args = ["valid_moodle_session_cookie_123456"]
+
+        engine = MonitorEngine(MagicMock())
+        future_resume = asyncio.Future()
+        future_resume.set_result(None)
+        engine.resume_user = MagicMock(return_value=future_resume)
+
+        monkeypatch.setattr("handlers.auth.get_engine", lambda c=None: engine)
+
+        await cmd_cookie(update, ctx)
+
+    asyncio.run(_run())
+
+    assert keepalive_mock.call_count == 1
+    saved = db.load_lms_session(owner_id)
+    assert saved is not None
+    assert saved["cookies"][0]["value"] == "valid_moodle_session_cookie_123456"
+
+    # User monitoring must be re-activated
+    user = db.get_user(owner_id)
+    assert user["is_monitoring"] == 1
+
