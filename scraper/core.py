@@ -344,7 +344,18 @@ class LMSScraper:
             resp.raise_for_status()
             soup = self._soup_from_response(resp)
             resp_text = getattr(resp, "text", "") or ""
-            if self._check_logged_in(soup, resp_text):
+            # Moodle themes do not all expose the same user-menu / user-id markup.
+            # Reaching the protected /my/ area without being redirected to login is
+            # also reliable evidence that the imported session is authenticated.
+            body = soup.find("body")
+            body_classes = body.get("class", []) if body else []
+            final_path = urlsplit(getattr(resp, "url", "") or resolve_lms_url("my/")).path.rstrip("/")
+            protected_my_path = urlsplit(resolve_lms_url("my/")).path.rstrip("/")
+            stayed_on_protected_page = (
+                final_path == protected_my_path or final_path.startswith(protected_my_path + "/")
+            )
+            explicitly_logged_out = "notloggedin" in body_classes or self._is_login_soup(soup)
+            if self._check_logged_in(soup, resp_text) or (stayed_on_protected_page and not explicitly_logged_out):
                 with self._state_lock:
                     self.logged_in = True
                     self.session_expired = False
