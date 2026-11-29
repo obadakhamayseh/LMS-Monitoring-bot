@@ -382,9 +382,22 @@ class MonitorEngine:
             tid = int(user["telegram_id"])
             with self._state_lock:
                 current = self._sessions.get(tid)
+                waf_until = self._waf_backoff_until.get(tid, 0.0)
+                transient_until = self._transient_backoff_until.get(tid, 0.0)
             if not current or not getattr(current[2], "logged_in", False):
                 continue
             scraper = current[2]
+            now = time.monotonic()
+            if now < waf_until or now < transient_until:
+                continue
+            # Clear a previous WAF cooldown only after its backoff has elapsed, then
+            # let the normal keepalive check determine whether the session survived.
+            if getattr(scraper, "waf_blocked", False) is True:
+                with getattr(scraper, "_state_lock", threading.RLock()):
+                    scraper.waf_blocked = False
+                clear_cooldown = getattr(getattr(scraper, "http", None), "clear_waf_cooldown", None)
+                if callable(clear_cooldown):
+                    clear_cooldown()
             # Ping if idle for more than idle_threshold (default 45s) to avoid 1-minute server disconnect
             if time.monotonic() - getattr(scraper, "last_request_at", 0.0) >= idle_threshold:
                 lock = self._user_locks.setdefault(tid, asyncio.Lock())
@@ -396,18 +409,72 @@ class MonitorEngine:
                             logger.debug("Keepalive ping successful for user %s", tid)
                             await self._persist_scraper_session_async(tid, scraper)
                         else:
-                            logger.warning("Keepalive ping failed for user %s; session expired on LMS", tid)
-                            with self._state_lock:
-                                self._auth_required.add(tid)
-                            await self._notify_auth_stopped(
-                                tid,
-                                "🚨 <b>تنبيه: انتهت جلسة موقع الجامعة (LMS)!</b>\n"
-                                "━━━━━━━━━━━━━━━━━━━━━━\n"
-                                "تعذّر على البوت الحفاظ على جلستك أو تجديدها لأن خادم الجامعة أنهى الجلسة.\n"
-                                "⏸️ <b>توقفت المراقبة مؤقتاً</b> لحين تجديد الجلسة لضمان عدم تفويت أي واجبات جديدة.\n\n"
-                                "👉 <b>لتجديد الجلسة فوراً ومتابعة المراقبة:</b>\n"
-                                "اضغط على الزر أدناه لتجديد الجلسة بالكوكيز وتخطي جدار الحماية (WAF).",
-                            )
+                            session_expired = getattr(scraper, "session_expired", None)
+                            waf_blocked = getattr(scraper, "waf_blocked", None)
+                            if session_expired is True and waf_blocked is not True:
+                                username = str(user.get("lms_username") or "").strip()
+                                password = user.get("lms_password") or ""
+                                if username and password:
+                                    logger.info("Keepalive found an expired LMS session for %s; renewing automatically", tid)
+                                    renewed, renewal_error = await self._ensure_logged_in(
+                                        user,
+                                        force_fresh=True,
+                                        notify_on_invalid=False,
+                                    )
+                                    if renewed:
+                                        logger.info("Automatically renewed LMS session for %s", tid)
+                                        continue
+
+                                    with self._state_lock:
+                                        auth_required = tid in self._auth_required
+                                        waf_retry_pending = time.monotonic() < self._waf_backoff_until.get(tid, 0.0)
+                                    if waf_retry_pending:
+                                        logger.warning("Automatic renewal for %s is waiting for the university WAF cooldown", tid)
+                                        await self._notify_auth_stopped(
+                                            tid,
+                                            "⚠️ <b>تجديد الجلسة تلقائياً متعذر مؤقتاً</b>\n\n"
+                                            "انتهت جلسة الجامعة، وحاول البوت تسجيل الدخول تلقائياً لكن جدار الحماية طلب تحققاً أمنياً.\n"
+                                            "سيعيد المحاولة تلقائياً؛ إذا استمر طلب CAPTCHA، سجّل الدخول من الزر أدناه مرة واحدة.",
+                                        )
+                                    elif auth_required:
+                                        await self._notify_auth_stopped(
+                                            tid,
+                                            "⚠️ <b>تعذّر تجديد الجلسة تلقائياً</b>\n\n"
+                                            "رفض موقع الجامعة بيانات الدخول المحفوظة. حدّث بياناتك من زر إعادة تسجيل الدخول أدناه.",
+                                        )
+                                    else:
+                                        logger.warning("Automatic renewal for %s was deferred: %s", tid, renewal_error)
+                                    continue
+
+                                logger.warning("Cannot renew LMS session for %s automatically; no saved password", tid)
+                                with self._state_lock:
+                                    self._auth_required.add(tid)
+                                await self._notify_auth_stopped(
+                                    tid,
+                                    "⚠️ <b>انتهت جلسة الجامعة ولا توجد كلمة مرور محفوظة للتجديد التلقائي.</b>\n\n"
+                                    "سجّل الدخول مرة واحدة من الزر أدناه؛ بعدها سيجدد البوت الجلسة تلقائياً باستخدام بيانات الدخول المحفوظة.",
+                                )
+                            elif waf_blocked is True:
+                                with self._state_lock:
+                                    self._waf_backoff_until[tid] = time.monotonic() + self.WAF_BACKOFF_SECONDS
+                                get_observability().record_waf_state(
+                                    True,
+                                    until_ts=time.time() + self.WAF_BACKOFF_SECONDS,
+                                )
+                                logger.warning("Keepalive for %s hit a WAF challenge; will retry after cooldown", tid)
+                            elif session_expired is False and waf_blocked is False:
+                                with self._state_lock:
+                                    self._transient_backoff_until[tid] = (
+                                        time.monotonic() + self.TRANSIENT_BACKOFF_SECONDS
+                                    )
+                                logger.warning("Keepalive for %s failed temporarily; will retry automatically", tid)
+                            else:
+                                # Preserve a clear diagnostic for older/custom scraper
+                                # implementations that do not expose auth state flags.
+                                logger.warning("Keepalive could not classify session state for user %s", tid)
+                                with self._state_lock:
+                                    self._auth_required.add(tid)
+                                await self._notify_auth_stopped(tid)
                     except Exception as exc:
                         logger.debug("Keepalive ping skipped for user %s: %s", tid, exc)
 
