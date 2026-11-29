@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -637,6 +638,118 @@ async def cmd_cookie(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         raw_text = " ".join(args).strip()
         return await _apply_and_verify_cookies(update, ctx, raw_text)
     return await cookie_start(update, ctx)
+
+
+async def handle_check_session(
+    msg_obj: Any,
+    tid: int,
+    ctx: Any = None,
+    edit: bool = True,
+) -> None:
+    """Verify live LMS session status, inspect keepalive health, and report back to user."""
+    send_fn = resolve_hook("_send", _send, _DEFAULT_SEND)
+    user = await _run_blocking(db.get_user, tid)
+    session_data = await _run_blocking(db.load_lms_session, tid)
+
+    if not user and not session_data:
+        text = (
+            "⚠️ <b>لا توجد جلسة مسجلة حالياً!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "لم يتم تسجيل الدخول أو ربط الجلسة في البوت بعد.\n\n"
+            "يرجى تسجيل الدخول أو ربط الكوكيز لتفعيل المراقبة التلقائية."
+        )
+        buttons = [
+            [InlineKeyboardButton("🔑 تسجيل الدخول إلى LMS", callback_data="login_start")],
+            [InlineKeyboardButton("🍪 ربط الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")],
+            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu")],
+        ]
+        await send_fn(msg_obj, text, buttons, edit=edit)
+        return
+
+    engine = get_engine(ctx)
+    scraper = None
+    is_alive = False
+    full_name = (user.get("full_name") if user else "") or ""
+    std_id = (user.get("lms_username") if user else "") or ""
+
+    if engine and hasattr(engine, "get_user_scraper"):
+        scraper = engine.get_user_scraper(tid)
+
+    if scraper is not None and getattr(scraper, "logged_in", False):
+        try:
+            loop = asyncio.get_running_loop()
+            is_alive = await loop.run_in_executor(None, scraper.keep_session_alive)
+            if is_alive:
+                full_name = scraper.full_name or full_name
+                std_id = scraper.username or std_id or scraper.user_id or ""
+        except Exception:
+            is_alive = False
+
+    if not is_alive:
+        username = user.get("lms_username", "") if user else ""
+        password = user.get("lms_password", "") if user else ""
+        scraper_cls = resolve_hook("LMSScraper", LMSScraper, _DEFAULT_LMS_SCRAPER)
+        test_scraper = scraper_cls(username, password)
+        try:
+            if session_data and isinstance(session_data, dict):
+                test_scraper.restore_session_state(session_data)
+            loop = asyncio.get_running_loop()
+            is_alive = await loop.run_in_executor(None, test_scraper.keep_session_alive)
+            if is_alive:
+                full_name = test_scraper.full_name or full_name
+                std_id = test_scraper.username or std_id or test_scraper.user_id or ""
+                state = test_scraper.export_session_state()
+                await _run_blocking(db.save_lms_session, tid, state)
+                if engine and hasattr(engine, "resume_user"):
+                    await engine.resume_user(tid, test_scraper)
+                else:
+                    test_scraper.close()
+            else:
+                test_scraper.close()
+        except Exception:
+            is_alive = False
+            test_scraper.close()
+
+    amman_tz = timezone(timedelta(hours=3))
+    now_str = datetime.now(amman_tz).strftime("%I:%M %p - %Y/%m/%d")
+
+    if is_alive:
+        student_display = escape_html(full_name or "طالب مسجل")
+        std_display = escape_html(std_id or "غير محدد")
+        text = (
+            "✅ <b>تقرير فحص الجلسة: نشطة وتعمل 100%</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"👤 <b>اسم الطالب:</b> {student_display}\n"
+            f"🆔 <b>الرقم الجامعي / المعرّف:</b> <code>{std_display}</code>\n"
+            "🟢 <b>حالة الاتصال:</b> متصل بموقع الجامعة بنجاح\n"
+            "🛡️ <b>جدار الحماية (WAF):</b> تم تجاوزه وتثبيت الجلسة\n"
+            "🔄 <b>التنشيط الدوري:</b> يعمل تلقائياً كل 15 دقيقة (Keepalive)\n"
+            f"⏰ <b>تاريخ ووقت الفحص:</b> <code>{now_str}</code>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "💡 نظام المراقبة يتابع واجباتك وكويزاتك وإعلاناتك على مدار الساعة دون أي انقطاع."
+        )
+        buttons = [
+            [InlineKeyboardButton("🔄 إعادة فحص الجلسة", callback_data="check_session")],
+            [InlineKeyboardButton("⚡ فحص المواد فوري", callback_data="check_now"),
+             InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu")],
+        ]
+    else:
+        text = (
+            "⚠️ <b>تقرير فحص الجلسة: الجلسة منتهية أو ملغاة!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "❌ <b>حالة الاتصال:</b> غير متصل (Session Expired)\n"
+            "📌 <b>السبب:</b> قام خادم الجامعة بإنهاء الجلسة أو لم يتم تجديدها بنجاح.\n"
+            f"⏰ <b>وقت الفحص:</b> <code>{now_str}</code>\n\n"
+            "⏸️ <i>توقفت المراقبة التلقائية مؤقتاً لحين تجديد الجلسة لضمان استلام التنبيهات.</i>\n\n"
+            "👉 <b>الحل الفوري:</b> اضغط على زر الكوكيز لتجديد الجلسة وتخطي الـ CAPTCHA فوراً."
+        )
+        buttons = [
+            [InlineKeyboardButton("🍪 تجديد الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")],
+            [InlineKeyboardButton("🔑 تسجيل الدخول مجدداً", callback_data="login_start")],
+            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu")],
+        ]
+
+    await send_fn(msg_obj, text, buttons, edit=edit)
 
 
 async def handle_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:

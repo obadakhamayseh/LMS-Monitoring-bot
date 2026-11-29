@@ -776,7 +776,11 @@ async def _render_status_view(msg_obj: Any, edit: bool = False) -> None:
     if snap.get("last_error"):
         lines.append(f"⚠️ آخر خطأ: <code>{escape_html(str(snap['last_error'])[:160])}</code>")
 
-    await send_fn(msg_obj, "\n".join(lines), _back_kb("main_menu"), edit=edit)
+    status_buttons = [
+        [InlineKeyboardButton("🩺 فحص الجلسة المباشر", callback_data="check_session")],
+        [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu")],
+    ]
+    await send_fn(msg_obj, "\n".join(lines), status_buttons, edit=edit)
 
 
 async def status_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:

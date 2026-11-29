@@ -9,7 +9,12 @@ from telegram import Update
 from telegram.ext import ContextTypes, ConversationHandler
 
 import database as db
-from handlers.auth import _send_app_pairing, handle_confirm_logout, handle_logout_prompt
+from handlers.auth import (
+    _send_app_pairing,
+    handle_check_session,
+    handle_confirm_logout,
+    handle_logout_prompt,
+)
 from handlers.common import (
     MAX_CHECK_INTERVAL,
     MIN_CHECK_INTERVAL,
@@ -136,6 +141,10 @@ async def _dispatch_callback(
 
     elif data == "check_now":
         await handle_check_now(q.message, tid, user, ctx, _answer_once)
+
+    elif data == "check_session":
+        await _answer_once("⏳ جارٍ فحص الجلسة...")
+        await handle_check_session(q.message, tid, ctx, edit=True)
 
     elif data == "stats":
         if not user:

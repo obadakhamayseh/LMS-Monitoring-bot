@@ -191,6 +191,7 @@ def _main_kb(user: Any = None) -> list[list[InlineKeyboardButton]]:
         return [
             [InlineKeyboardButton("🔑 تسجيل الدخول إلى LMS", callback_data="login_start")],
             [InlineKeyboardButton("🍪 ربط الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")],
+            [InlineKeyboardButton("🩺 فحص حالة الجلسة", callback_data="check_session")],
         ]
     is_mon = user.get("is_monitoring", 0) if isinstance(user, dict) else False
     mon_btn = (
@@ -232,6 +233,10 @@ def _main_kb(user: Any = None) -> list[list[InlineKeyboardButton]]:
         [
             InlineKeyboardButton("📊 الإحصائيات", callback_data="stats"),
             InlineKeyboardButton("⚙️ إعدادات الإشعارات", callback_data="settings"),
+        ],
+        [
+            InlineKeyboardButton("🩺 فحص حالة الجلسة", callback_data="check_session"),
+            InlineKeyboardButton("🍪 تجديد الكوكيز", callback_data="cookie_start"),
         ],
         [
             InlineKeyboardButton("📲 ربط تطبيق الهاتف", callback_data="app_pair"),

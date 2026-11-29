@@ -394,6 +394,19 @@ class MonitorEngine:
                         if ok:
                             logger.debug("Keepalive ping successful for user %s", tid)
                             await self._persist_scraper_session_async(tid, scraper)
+                        else:
+                            logger.warning("Keepalive ping failed for user %s; session expired on LMS", tid)
+                            with self._state_lock:
+                                self._auth_required.add(tid)
+                            await self._notify_auth_stopped(
+                                tid,
+                                "🚨 <b>تنبيه: انتهت جلسة موقع الجامعة (LMS)!</b>\n"
+                                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                                "تعذّر على البوت الحفاظ على جلستك أو تجديدها لأن خادم الجامعة أنهى الجلسة.\n"
+                                "⏸️ <b>توقفت المراقبة مؤقتاً</b> لحين تجديد الجلسة لضمان عدم تفويت أي واجبات جديدة.\n\n"
+                                "👉 <b>لتجديد الجلسة فوراً ومتابعة المراقبة:</b>\n"
+                                "اضغط على الزر أدناه لتجديد الجلسة بالكوكيز وتخطي جدار الحماية (WAF).",
+                            )
                     except Exception as exc:
                         logger.debug("Keepalive ping skipped for user %s: %s", tid, exc)
 
@@ -886,6 +899,15 @@ class MonitorEngine:
             if scraper:
                 await self._persist_scraper_session_async(tid, scraper)
 
+    def get_user_scraper(self, telegram_id: int) -> Optional[LMSScraper]:
+        """Return the active cached scraper for a user if logged in, else None."""
+        tid = int(telegram_id)
+        with self._state_lock:
+            current = self._sessions.get(tid)
+            if current and getattr(current[2], "logged_in", False):
+                return current[2]
+        return None
+
     async def stop_user(self, telegram_id: int):
         """Clean up active scraper session and cache when a user logs out."""
         await self.invalidate_user_session_async(telegram_id, logout=True)
@@ -896,14 +918,18 @@ class MonitorEngine:
             if tid in self._auth_alerted:
                 return True
         text = message or (
+            "🚨 <b>تنبيه: انتهت جلسة موقع الجامعة (LMS)!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
             "⚠️ انتهت جلسة نظام الجامعة وتوقفت مراقبة المواد مؤقتاً.\n\n"
-            "أعد تسجيل الدخول من الزر أدناه. ستبقى المواد المراقبة وإعداداتها محفوظة، "
-            "وسيتابع البوت الفحص بعد نجاح الدخول."
+            "أعد تسجيل الدخول أو حدّث الكوكيز من الأزرار أدناه. ستبقى المواد المراقبة وإعداداتها محفوظة، "
+            "وسيتابع البوت الفحص فور تجديد الجلسة."
         )
-        keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton("🔑 إعادة تسجيل الدخول", callback_data="login_start")
-        ]])
-        sent = await self._send(tid, text, keyboard=keyboard, plain=True)
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🍪 تجديد الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")],
+            [InlineKeyboardButton("🔑 إعادة تسجيل الدخول", callback_data="login_start")],
+            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu")],
+        ])
+        sent = await self._send(tid, text, keyboard=keyboard, plain=False)
         if sent:
             with self._state_lock:
                 self._auth_alerted.add(tid)

@@ -408,3 +408,108 @@ def test_cookie_interactive_flow(isolated_db: Path, monkeypatch: pytest.MonkeyPa
     assert "BNIS_vid" in cookie_names
 
 
+def test_handle_check_session_active(isolated_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from handlers.auth import handle_check_session
+    import config
+
+    owner_id = int(config.OWNER_TELEGRAM_ID)
+    db.save_user(owner_id, "20240001", "pass", "42", "Student Ali")
+    db.save_lms_session(owner_id, {
+        "cookies": [{"name": "MoodleSession", "value": "test_tok", "domain": "mulms.mutah.edu.jo"}],
+        "full_name": "Student Ali",
+        "username": "20240001",
+    })
+
+    keepalive_mock = MagicMock(return_value=True)
+    monkeypatch.setattr(LMSScraper, "keep_session_alive", keepalive_mock)
+
+    sent_messages = []
+
+    async def _mock_send(msg_obj, text, keyboard=None, edit=True):
+        sent_messages.append((text, keyboard))
+
+    monkeypatch.setattr("handlers.auth._send", _mock_send)
+
+    async def _run():
+        mock_msg = MagicMock()
+        await handle_check_session(mock_msg, owner_id, ctx=None, edit=False)
+
+    asyncio.run(_run())
+
+    assert len(sent_messages) == 1
+    text, kb = sent_messages[0]
+    assert "نشطة وتعمل" in text
+    assert "Student Ali" in text
+    assert "20240001" in text
+
+
+def test_handle_check_session_expired(isolated_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from handlers.auth import handle_check_session
+    import config
+
+    owner_id = int(config.OWNER_TELEGRAM_ID)
+    db.save_user(owner_id, "20240001", "pass", "42", "Student Ali")
+
+    keepalive_mock = MagicMock(return_value=False)
+    monkeypatch.setattr(LMSScraper, "keep_session_alive", keepalive_mock)
+
+    sent_messages = []
+
+    async def _mock_send(msg_obj, text, keyboard=None, edit=True):
+        sent_messages.append((text, keyboard))
+
+    monkeypatch.setattr("handlers.auth._send", _mock_send)
+
+    async def _run():
+        mock_msg = MagicMock()
+        await handle_check_session(mock_msg, owner_id, ctx=None, edit=False)
+
+    asyncio.run(_run())
+
+    assert len(sent_messages) == 1
+    text, kb = sent_messages[0]
+    assert "الجلسة منتهية أو ملغاة" in text
+    # Verify cookie renewal button exists
+    cb_data = [btn.callback_data for row in kb for btn in row if hasattr(btn, "callback_data")]
+    assert "cookie_start" in cb_data
+
+
+def test_keepalive_failure_alerts_user(isolated_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import config
+    owner_id = int(config.OWNER_TELEGRAM_ID)
+    db.save_user(owner_id, "20240001", "pass", "42", "Student Ali")
+    db.set_monitoring(owner_id, True)
+
+    fake_bot = MagicMock()
+    alerts = []
+
+    async def _mock_send(chat_id, text, **kwargs):
+        alerts.append((chat_id, text))
+        return MagicMock()
+
+    fake_bot.send_message = MagicMock(side_effect=_mock_send)
+
+    engine = MonitorEngine(fake_bot)
+
+    mock_scraper = MagicMock()
+    mock_scraper.logged_in = True
+    mock_scraper.last_request_at = 0.0  # idle > 10m
+    mock_scraper.keep_session_alive = MagicMock(return_value=False)
+
+    with engine._state_lock:
+        engine._sessions[owner_id] = ("20240001", "pass", mock_scraper)
+
+    async def _run():
+        engine._running = True
+        await engine._scheduled_keepalive()
+
+    asyncio.run(_run())
+
+    # User should have received the session expired alert
+    assert len(alerts) >= 1
+    chat_id, alert_text = alerts[0]
+    assert chat_id == owner_id
+    assert "انتهت جلسة موقع الجامعة" in alert_text
+
+
+
