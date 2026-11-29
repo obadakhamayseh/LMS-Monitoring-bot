@@ -76,7 +76,7 @@ class MonitorEngine:
     TICK_BACKOFF_MAX = 300.0
     JOB_ID = "monitor_poll_tick"
     STALE_WATCHDOG_JOB_ID = "monitor_stale_watchdog"
-    KEEPALIVE_INTERVAL_SECONDS = 900
+    KEEPALIVE_INTERVAL_SECONDS = getattr(config, "KEEPALIVE_INTERVAL_SECONDS", 60)
     KEEPALIVE_JOB_ID = "monitor_session_keepalive"
 
     def __init__(self, bot: Bot, reminder_engine=None):
@@ -373,10 +373,11 @@ class MonitorEngine:
         logger.error("%s (consecutive=%d; backing off %.1fs)", message, self._tick_error_count, delay)
 
     async def _scheduled_keepalive(self) -> None:
-        """Lightweight background keepalive to keep Moodle sessions continuously warm (runs every 15m)."""
+        """Lightweight background keepalive to keep Moodle sessions continuously warm (runs every 1m)."""
         if not self._running:
             return
         users = await self._run_db(db.get_all_monitoring_users)
+        idle_threshold = max(10, min(getattr(self, "KEEPALIVE_INTERVAL_SECONDS", 60) - 15, 45))
         for user in users:
             tid = int(user["telegram_id"])
             with self._state_lock:
@@ -384,8 +385,8 @@ class MonitorEngine:
             if not current or not getattr(current[2], "logged_in", False):
                 continue
             scraper = current[2]
-            # Only ping if idle for more than 10 minutes
-            if time.monotonic() - getattr(scraper, "last_request_at", 0.0) >= 600:
+            # Ping if idle for more than idle_threshold (default 45s) to avoid 1-minute server disconnect
+            if time.monotonic() - getattr(scraper, "last_request_at", 0.0) >= idle_threshold:
                 lock = self._user_locks.setdefault(tid, asyncio.Lock())
                 async with lock:
                     try:

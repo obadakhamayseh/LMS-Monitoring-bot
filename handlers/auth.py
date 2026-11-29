@@ -577,7 +577,7 @@ async def _apply_and_verify_cookies(
         f"✅ <b>تم استيراد الجلسة وتجاوز جدار الحماية بنجاح!</b>\n\n"
         f"👤 مرحباً بك: <b>{full_name}</b>\n"
         "🟢 أصبحت المراقبة نشطة الآن على السيرفر 24/7.\n"
-        "🔄 تم تفعيل التجديد التلقائي (Keepalive) كل 15 دقيقة لإبقاء الجلسة دافئة ومتصلة دائماً دون توقف."
+        "🔄 تم تفعيل التجديد التلقائي (Keepalive) كل دقيقة لإبقاء الجلسة دافئة ومتصلة دائماً دون توقف."
     )
     try:
         await wait_msg.edit_text(success_text, reply_markup=success_markup, parse_mode="HTML")
@@ -606,7 +606,7 @@ async def cookie_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         "• <b>الكمبيوتر:</b> اضغط F12 ⬅️ Application / Storage ⬅️ Cookies ⬅️ موقع الجامعة ⬅️ انسخ قيمة MoodleSession.\n"
         "• <b>أو عبر إضافة للمتصفح:</b> مثل Cookie-Editor أو EditThisCookie (انسخ الرمز أو صدّر JSON).\n\n"
         "3️⃣ <b>أرسل القيمة هنا مباشرة في المحادثة</b> كرسالة عادية.\n\n"
-        "💡 <i>سيتولى البوت بعد ذلك تجديد الجلسة تلقائياً كل 15 دقيقة لمنع انتهائها نهائياً!</i>"
+        "💡 <i>سيتولى البوت بعد ذلك تجديد الجلسة تلقائياً كل دقيقة لمنع انتهائها نهائياً!</i>"
     )
     cancel_btns = _cookie_cancel_buttons()
     cancel_markup = InlineKeyboardMarkup(cancel_btns)
@@ -723,7 +723,7 @@ async def handle_check_session(
             f"🆔 <b>الرقم الجامعي / المعرّف:</b> <code>{std_display}</code>\n"
             "🟢 <b>حالة الاتصال:</b> متصل بموقع الجامعة بنجاح\n"
             "🛡️ <b>جدار الحماية (WAF):</b> تم تجاوزه وتثبيت الجلسة\n"
-            "🔄 <b>التنشيط الدوري:</b> يعمل تلقائياً كل 15 دقيقة (Keepalive)\n"
+            "🔄 <b>التنشيط الدوري:</b> يعمل تلقائياً كل دقيقة (Keepalive)\n"
             f"⏰ <b>تاريخ ووقت الفحص:</b> <code>{now_str}</code>\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
             "💡 نظام المراقبة يتابع واجباتك وكويزاتك وإعلاناتك على مدار الساعة دون أي انقطاع."

@@ -77,6 +77,7 @@ ENABLE_WEB_PUSH: bool = _env_bool("ENABLE_WEB_PUSH", False)
 LOG_FORMAT: str = (os.environ.get("LOG_FORMAT", "json") or "json").strip().lower() or "json"
 ENABLE_STALE_ALERT: bool = _env_bool("ENABLE_STALE_ALERT", True)
 STALE_MONITOR_SECONDS: int = _env_int("STALE_MONITOR_SECONDS", 3600)
+KEEPALIVE_INTERVAL_SECONDS: int = _env_int("KEEPALIVE_INTERVAL_SECONDS", 60)
 
 LMS_BASE_URL = "https://mulms.mutah.edu.jo"
 LMS_LOGIN_URL = f"{LMS_BASE_URL}/login/index.php"
