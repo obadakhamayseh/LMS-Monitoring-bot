@@ -367,7 +367,7 @@ def init_db():
                     notify_absence_risk INTEGER DEFAULT 1,
                     max_absence_pct     REAL    DEFAULT 15.0,
                     enable_web_push     INTEGER DEFAULT 1,
-                    check_interval      INTEGER DEFAULT 10,
+                    check_interval      INTEGER DEFAULT 300,
                     created_at          TIMESTAMPTZ DEFAULT NOW(),
                     last_check          TEXT
                 )
@@ -549,7 +549,7 @@ def init_db():
                     notify_absence_risk INTEGER DEFAULT 1,
                     max_absence_pct     REAL    DEFAULT 15.0,
                     enable_web_push     INTEGER DEFAULT 1,
-                    check_interval      INTEGER DEFAULT 10,
+                    check_interval      INTEGER DEFAULT 300,
                     created_at          TEXT    DEFAULT (datetime('now','localtime')),
                     last_check          TEXT
                 )
@@ -721,6 +721,12 @@ def init_db():
         if not db.fetchone("SELECT version FROM schema_migrations WHERE version=?",
                            (interval_migration,)):
             db.execute("UPDATE users SET check_interval=10 WHERE check_interval=5")
+            db.execute("INSERT INTO schema_migrations (version) VALUES (?)",
+                       (interval_migration,))
+        interval_migration = "check_interval_10_to_300_v1"
+        if not db.fetchone("SELECT version FROM schema_migrations WHERE version=?",
+                           (interval_migration,)):
+            db.execute("UPDATE users SET check_interval=300 WHERE check_interval=10")
             db.execute("INSERT INTO schema_migrations (version) VALUES (?)",
                        (interval_migration,))
 

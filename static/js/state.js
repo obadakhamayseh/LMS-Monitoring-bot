@@ -32,7 +32,7 @@ function _defaultUserProfile() {
     full_name: 'طالب جامعة مؤتة',
     lms_username: '',
     is_monitoring: true,
-    check_interval: 10,
+    check_interval: 300,
     last_check: 'لم يتم بعد',
     notify_assign: true,
     notify_quiz: true,

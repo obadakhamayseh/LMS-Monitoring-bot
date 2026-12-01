@@ -412,7 +412,7 @@ async def _render_stats_view(msg_obj: Any, tid: int, user: dict, edit: bool = Fa
     mon_st = "🟢 نشطة" if user["is_monitoring"] else "🔴 متوقفة"
     uname = escape_html(user.get("full_name") or user["lms_username"])
     std_id = escape_html(user.get("lms_username") or "")
-    iv_txt = _format_interval(user.get("check_interval", 10))
+    iv_txt = _format_interval(user.get("check_interval", 300))
 
     await send_fn(
         msg_obj,
@@ -626,7 +626,7 @@ async def _render_settings(msg_obj: Any, user: dict, edit: bool = False) -> None
     dig = "🔔 مفعل" if user.get("digest_enabled", 1) else "🔕 معطل"
     risk = "🔔 مفعل" if user.get("notify_absence_risk", 1) else "🔕 معطل"
     api = "⚡ مفعل" if user.get("use_moodle_api", 0) else "🔒 معطل"
-    iv = user.get("check_interval", 10)
+    iv = user.get("check_interval", 300)
     iv_txt = _format_interval(iv)
 
     keyboard = [
@@ -658,6 +658,7 @@ async def _render_settings(msg_obj: Any, user: dict, edit: bool = False) -> None
             InlineKeyboardButton(f"{'✔ ' if iv == 60 else ''}1 س", callback_data="iv_60"),
         ],
         [
+            InlineKeyboardButton(f"{'✔ ' if iv == 300 else ''}5 س", callback_data="iv_300"),
             InlineKeyboardButton(f"{'✔ ' if iv == 360 else ''}6 س", callback_data="iv_360"),
             InlineKeyboardButton(f"{'✔ ' if iv == 1440 else ''}24 س", callback_data="iv_1440"),
         ],

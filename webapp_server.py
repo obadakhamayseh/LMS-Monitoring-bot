@@ -1291,7 +1291,7 @@ def _build_user_data_payload(tid: int) -> dict[str, Any]:
         "lms_username": user["lms_username"],
         "full_name": user.get("full_name") or user["lms_username"],
         "is_monitoring": bool(user.get("is_monitoring", 0)),
-        "check_interval": user.get("check_interval", 10),
+        "check_interval": user.get("check_interval", 300),
         "notify_assign": bool(user.get("notify_assign", 1)),
         "notify_quiz": bool(user.get("notify_quiz", 1)),
         "notify_resource": bool(user.get("notify_resource", 1)),

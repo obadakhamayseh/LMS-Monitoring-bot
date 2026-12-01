@@ -532,7 +532,7 @@ async def handle_start_monitor(
         await _answer_once("لا توجد مواد مراقَبة!\nأضف مادة أولاً.", show_alert=True)
         return
     await _run_blocking(db.set_monitoring, tid, True)
-    iv_txt = _format_interval(user.get("check_interval", 10))
+    iv_txt = _format_interval(user.get("check_interval", 300))
     clist = "\n".join(f"  • <b>{escape_html(c['course_name'][:40])}</b>" for c in courses)
     send_fn = resolve_hook("_send", _send, _DEFAULT_SEND)
     await send_fn(

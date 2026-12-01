@@ -707,7 +707,7 @@ class MonitorEngine:
             if last_dt.tzinfo is None:
                 last_dt = last_dt.replace(tzinfo=timezone.utc)
             elapsed = (datetime.now(timezone.utc) - last_dt.astimezone(timezone.utc)).total_seconds()
-            interval_min = max(1, int(user.get("check_interval", 10)))
+            interval_min = max(1, int(user.get("check_interval", 300)))
             return elapsed >= interval_min * 60
         except (TypeError, ValueError):
             return True

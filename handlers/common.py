@@ -120,7 +120,7 @@ def validate_check_interval(raw: Any) -> Optional[int]:
 
 
 def _format_interval(minutes: int) -> str:
-    minutes = int(minutes or 10)
+    minutes = int(minutes or 300)
     if minutes >= 60:
         hours = minutes // 60
         rem_min = minutes % 60
