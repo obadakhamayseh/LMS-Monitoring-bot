@@ -8,11 +8,13 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes, ConversationHandler
 
 import database as db
+from config import LMS_BASE_URL
 from handlers.common import (
     STATE_COOKIE,
     STATE_LOGIN_PASS,
@@ -437,8 +439,8 @@ def parse_cookie_input(raw_input: str) -> dict[str, str]:
     if text.lower().startswith("cookie:"):
         text = text[7:].strip()
 
-    # 3. Look for key=value pairs (standard HTTP cookie format separated by semicolons/newlines)
-    pairs = re.findall(r"([A-Za-z0-9_.-]+)\s*=\s*([^;,\r\n\t]+)", text)
+    # 3. Look for key=value or key: value pairs (standard HTTP cookie format separated by semicolons/newlines)
+    pairs = re.findall(r"([A-Za-z0-9_.-]+)\s*[:=]\s*([^;,\r\n\t]+)", text)
     if pairs:
         cookie_dict: dict[str, str] = {}
         for k, v in pairs:
@@ -446,12 +448,30 @@ def parse_cookie_input(raw_input: str) -> dict[str, str]:
             clean_v = v.strip().strip('"').strip("'")
             if clean_k and clean_v:
                 cookie_dict[clean_k] = clean_v
-        if cookie_dict:
+        if any(k.lower() == "moodlesession" for k in cookie_dict):
             return cookie_dict
 
-    # 4. Bare token check (user pasted only the value of MoodleSession)
+    # 4. Tab/multi-space separated DevTools table rows (e.g. "MoodleSession\tvalue\tmulms.mutah.edu.jo\t/")
+    table_dict: dict[str, str] = {}
+    for line in text.splitlines():
+        parts = [p.strip() for p in re.split(r"[\t]+|\s{2,}", line.strip()) if p.strip()]
+        if len(parts) >= 2 and re.match(r"^[A-Za-z0-9_.-]+$", parts[0]):
+            val = parts[1].strip('"').strip("'")
+            if val and not val.startswith(".") and " " not in val:
+                table_dict[parts[0]] = val
+    if any(k.lower() == "moodlesession" for k in table_dict):
+        return table_dict
+
+    # 5. Two-line copy ("MoodleSession\n<value>")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) == 2 and lines[0].lower() == "moodlesession":
+        val = lines[1].strip('"').strip("'")
+        if len(val) >= 8 and re.match(r"^[A-Za-z0-9_.~%-]+$", val):
+            return {"MoodleSession": val}
+
+    # 6. Bare token check (user pasted only the value of MoodleSession)
     bare = text.strip().strip('"').strip("'")
-    if len(bare) >= 8 and re.match(r"^[A-Za-z0-9_.-]+$", bare):
+    if len(bare) >= 8 and "\n" not in bare and "\t" not in bare and re.match(r"^[A-Za-z0-9_.~%-]+$", bare):
         return {"MoodleSession": bare}
 
     return {}
@@ -535,18 +555,38 @@ async def _apply_and_verify_cookies(
     scraper_cls = resolve_hook("LMSScraper", LMSScraper, _DEFAULT_LMS_SCRAPER)
     scraper = scraper_cls(username, password)
 
+    lms_host = urlsplit(LMS_BASE_URL).hostname or "mulms.mutah.edu.jo"
     for c_name, c_val in cookies.items():
-        scraper.session.cookies.set(c_name, c_val, domain="mulms.mutah.edu.jo", path="/")
+        scraper.session.cookies.set(c_name, c_val, domain=lms_host, path="/")
 
     ok = await _run_blocking(scraper.keep_session_alive)
     if not ok:
         fail_btns = _cookie_fail_buttons()
         fail_markup = InlineKeyboardMarkup(fail_btns)
-        fail_text = (
-            "❌ <b>فشل التحقق من الكوكيز!</b>\n\n"
-            "يبدو أن الجلسة منتهية الصلاحية أو أن المتصفح سجّل الخروج.\n\n"
-            "📌 <b>الحل:</b> افتح موقع الجامعة في متصفحك وتأكد من الدخول لحسابك، ثم انسخ كود <code>MoodleSession</code> الجديد وأعد المحاولة."
-        )
+        waf_blocked = bool(getattr(scraper, "waf_blocked", False))
+        session_expired = getattr(scraper, "session_expired", None)
+        err_msg = getattr(scraper, "error_message", None) or ""
+        if waf_blocked:
+            fail_text = (
+                "🛡️ <b>حجب جدار الحماية (WAF / CAPTCHA) التحقق من الكوكيز!</b>\n\n"
+                "جدار حماية موقع الجامعة طلب تحققاً أمنياً من السيرفر أثناء التحقق من الجلسة.\n\n"
+                "📌 <b>الحل:</b>\n"
+                "1️⃣ انسخ <b>جميع كوكيز الموقع</b> (بصيغة JSON من Cookie-Editor أو سطر <code>Cookie:</code> الكامل بما يشمل كوكيز <code>BNES_</code> و <code>BNIS_</code>) وليس <code>MoodleSession</code> فقط.\n"
+                "2️⃣ إن استمر الحجب، انتظر بضع دقائق حتى ينتهي التهدئة (Cooldown) ثم أعد المحاولة."
+            )
+        elif session_expired is False:
+            detail = f"\n<i>التفاصيل: {escape_html(err_msg)}</i>" if err_msg else ""
+            fail_text = (
+                "⚠️ <b>تعذّر الاتصال بموقع الجامعة للتحقق من الكوكيز!</b>\n\n"
+                f"حدث خطأ مؤقت في الاتصال بالخادم وليس بالضرورة انتهاء الجلسة.{detail}\n\n"
+                "📌 <b>الحل:</b> أعد المحاولة بعد لحظات."
+            )
+        else:
+            fail_text = (
+                "❌ <b>فشل التحقق من الكوكيز!</b>\n\n"
+                "يبدو أن الجلسة منتهية الصلاحية أو أن المتصفح سجّل الخروج.\n\n"
+                "📌 <b>الحل:</b> افتح موقع الجامعة في متصفحك وتأكد من الدخول لحسابك، ثم انسخ كود <code>MoodleSession</code> الجديد (أو سطر الكوكيز كاملاً) وأعد المحاولة."
+            )
         try:
             await wait_msg.edit_text(fail_text, reply_markup=fail_markup, parse_mode="HTML")
         except Exception:
@@ -554,14 +594,21 @@ async def _apply_and_verify_cookies(
         scraper.close()
         return ConversationHandler.END
 
-    state = scraper.export_session_state()
-    await _run_blocking(db.save_lms_session, tid, state)
     if user:
         await _run_blocking(db.set_monitoring, tid, True)
     else:
         u_name = scraper.username or (f"student_{scraper.user_id}" if scraper.user_id else "student")
+        scraper.username = u_name
         await _run_blocking(db.save_user, tid, u_name, "", scraper.user_id, scraper.full_name)
         await _run_blocking(db.set_monitoring, tid, True)
+        try:
+            ensure_fn = resolve_hook("_ensure_user_menu_button", _ensure_user_menu_button, _DEFAULT_ENSURE_MENU)
+            _track_background_task(asyncio.create_task(ensure_fn(update.get_bot(), tid)))
+        except Exception as exc:
+            logger.debug("Could not schedule menu button update after cookie login for %s: %s", tid, exc)
+
+    state = scraper.export_session_state()
+    await _run_blocking(db.save_lms_session, tid, state)
 
     engine = get_engine(ctx)
     if engine:
@@ -669,6 +716,8 @@ async def handle_check_session(
     engine = get_engine(ctx)
     scraper = None
     is_alive = False
+    waf_blocked = False
+    transient_error = ""
     full_name = (user.get("full_name") if user else "") or ""
     std_id = (user.get("lms_username") if user else "") or ""
 
@@ -682,32 +731,46 @@ async def handle_check_session(
             if is_alive:
                 full_name = scraper.full_name or full_name
                 std_id = scraper.username or std_id or scraper.user_id or ""
-        except Exception:
+            else:
+                waf_blocked = bool(getattr(scraper, "waf_blocked", False))
+                if not waf_blocked and getattr(scraper, "session_expired", None) is False:
+                    transient_error = getattr(scraper, "error_message", None) or ""
+        except Exception as exc:
             is_alive = False
+            transient_error = str(exc)
 
-    if not is_alive:
+    # Do NOT fire a second request if WAF already challenged the active scraper
+    if not is_alive and not waf_blocked:
         username = user.get("lms_username", "") if user else ""
         password = user.get("lms_password", "") if user else ""
         scraper_cls = resolve_hook("LMSScraper", LMSScraper, _DEFAULT_LMS_SCRAPER)
         test_scraper = scraper_cls(username, password)
         try:
+            restored = False
             if session_data and isinstance(session_data, dict):
-                test_scraper.restore_session_state(session_data)
-            loop = asyncio.get_running_loop()
-            is_alive = await loop.run_in_executor(None, test_scraper.keep_session_alive)
-            if is_alive:
-                full_name = test_scraper.full_name or full_name
-                std_id = test_scraper.username or std_id or test_scraper.user_id or ""
-                state = test_scraper.export_session_state()
-                await _run_blocking(db.save_lms_session, tid, state)
-                if engine and hasattr(engine, "resume_user"):
-                    await engine.resume_user(tid, test_scraper)
+                restored = bool(test_scraper.restore_session_state(session_data))
+            if restored:
+                loop = asyncio.get_running_loop()
+                is_alive = await loop.run_in_executor(None, test_scraper.keep_session_alive)
+                if is_alive:
+                    full_name = test_scraper.full_name or full_name
+                    std_id = test_scraper.username or std_id or test_scraper.user_id or ""
+                    state = test_scraper.export_session_state()
+                    await _run_blocking(db.save_lms_session, tid, state)
+                    if engine and hasattr(engine, "resume_user"):
+                        await engine.resume_user(tid, test_scraper)
+                    else:
+                        test_scraper.close()
                 else:
+                    waf_blocked = bool(getattr(test_scraper, "waf_blocked", False))
+                    if not waf_blocked and getattr(test_scraper, "session_expired", None) is False:
+                        transient_error = getattr(test_scraper, "error_message", None) or transient_error
                     test_scraper.close()
             else:
                 test_scraper.close()
-        except Exception:
+        except Exception as exc:
             is_alive = False
+            transient_error = str(exc)
             test_scraper.close()
 
     amman_tz = timezone(timedelta(hours=3))
@@ -732,6 +795,33 @@ async def handle_check_session(
             [InlineKeyboardButton("🔄 إعادة فحص الجلسة", callback_data="check_session")],
             [InlineKeyboardButton("⚡ فحص المواد فوري", callback_data="check_now"),
              InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu")],
+        ]
+    elif waf_blocked:
+        text = (
+            "🛡️ <b>تقرير فحص الجلسة: حجب مؤقت من جدار الحماية (WAF)</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            "🟡 <b>حالة الاتصال:</b> متوقف مؤقتاً بسبب تحقق أمني (CAPTCHA)\n"
+            "📌 <b>السبب:</b> جدار حماية موقع الجامعة طلب تحققاً أمنياً من السيرفر.\n"
+            f"⏰ <b>وقت الفحص:</b> <code>{now_str}</code>\n\n"
+            "👉 <b>الحل الفوري:</b> انسخ سطر الكوكيز كاملاً (بما يشمل كوكيز <code>BNES_</code> و <code>BNIS_</code>) وأرسله عبر زر الكوكيز أدناه، أو انتظر انتهاء التهدئة التلقائية."
+        )
+        buttons = [
+            [InlineKeyboardButton("🍪 تجديد الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")],
+            [InlineKeyboardButton("🔄 إعادة فحص الجلسة", callback_data="check_session")],
+            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu")],
+        ]
+    elif transient_error:
+        text = (
+            "⚠️ <b>تقرير فحص الجلسة: تعذّر الاتصال مؤقتاً بموقع الجامعة</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📌 <b>التفاصيل:</b> {escape_html(transient_error)}\n"
+            f"⏰ <b>وقت الفحص:</b> <code>{now_str}</code>\n\n"
+            "💡 قد تكون جلستك لا تزال فعالة، أعد الفحص بعد لحظات."
+        )
+        buttons = [
+            [InlineKeyboardButton("🔄 إعادة فحص الجلسة", callback_data="check_session")],
+            [InlineKeyboardButton("🍪 تجديد الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")],
+            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu")],
         ]
     else:
         text = (

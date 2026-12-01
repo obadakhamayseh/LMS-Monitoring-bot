@@ -1581,6 +1581,8 @@ def _open_webapp_scraper(tid: int, user: dict) -> tuple[Any, bool, bool]:
                 return scraper, True, True
         except Exception as exc:
             logger.debug("Could not restore webapp LMS session for %s: %s", tid, exc)
+    if not (user.get("lms_username") and user.get("lms_password")):
+        return scraper, False, False
     if scraper.login():
         _persist_webapp_session(tid, scraper)
         return scraper, True, False

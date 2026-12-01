@@ -384,12 +384,20 @@ class MonitorEngine:
                 current = self._sessions.get(tid)
                 waf_until = self._waf_backoff_until.get(tid, 0.0)
                 transient_until = self._transient_backoff_until.get(tid, 0.0)
-            if not current or not getattr(current[2], "logged_in", False):
-                continue
-            scraper = current[2]
+                auth_needed = tid in self._auth_required
             now = time.monotonic()
-            if now < waf_until or now < transient_until:
+            if auth_needed or now < waf_until or now < transient_until:
                 continue
+            if current is None:
+                # After a restart, restore any persisted LMS session so keepalive keeps it warm immediately
+                restored = self._get_session(user)
+                if not getattr(restored, "logged_in", False):
+                    continue
+                scraper = restored
+            elif not getattr(current[2], "logged_in", False):
+                continue
+            else:
+                scraper = current[2]
             # Clear a previous WAF cooldown only after its backoff has elapsed, then
             # let the normal keepalive check determine whether the session survived.
             if getattr(scraper, "waf_blocked", False) is True:
@@ -733,6 +741,18 @@ class MonitorEngine:
         if scraper.logged_in:
             return scraper, None
 
+        username = str(user.get("lms_username") or "").strip()
+        password = user.get("lms_password") or ""
+        if not username or not password:
+            # Cookie-only user without saved password: never hammer /login/index.php with empty credentials (trips WAF)
+            logger.info("Skipping password login for cookie-only user %s (no saved password)", tid)
+            with self._state_lock:
+                self._auth_required.add(tid)
+            err_msg = "انتهت جلسة LMS ولا توجد كلمة مرور محفوظة؛ يرجى تجديد الجلسة بالكوكيز (/cookie) أو تسجيل الدخول."
+            if notify_on_invalid:
+                await self._notify_auth_stopped(tid, err_msg)
+            return None, err_msg
+
         await self._respect_request_cooldown(scraper)
         ok_login = await loop.run_in_executor(None, scraper.login)
         if ok_login:
@@ -830,10 +850,8 @@ class MonitorEngine:
         async with lock:
             courses = await self._run_db(db.get_user_courses, tid, True)
             if not courses:
-                await self._discard_session_async(tid, logout=False)
-                with self._state_lock:
-                    self._auth_required.discard(tid)
-                    self._auth_alerted.discard(tid)
+                # Keep active session alive even before the user adds their first course,
+                # so keepalive warms the session and adding courses works immediately.
                 await self._run_db(db.update_last_check, tid)
                 return
 

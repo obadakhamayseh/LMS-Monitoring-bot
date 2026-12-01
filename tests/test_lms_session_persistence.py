@@ -512,4 +512,225 @@ def test_keepalive_failure_alerts_user(isolated_db: Path, monkeypatch: pytest.Mo
     assert "انتهت جلسة موقع الجامعة" in alert_text
 
 
+def test_parse_cookie_input_extended_formats() -> None:
+    from handlers.auth import parse_cookie_input
+
+    assert parse_cookie_input("MoodleSession: abcdef123456") == {"MoodleSession": "abcdef123456"}
+    assert parse_cookie_input("MoodleSession\tabcdef123456\tmulms.mutah.edu.jo\t/") == {
+        "MoodleSession": "abcdef123456"
+    }
+    assert parse_cookie_input("MoodleSession\nabcdef123456") == {"MoodleSession": "abcdef123456"}
+    parsed = parse_cookie_input(
+        "Cookie: MoodleSession=ms_val_123; BNES_MoodleSession=bnes_val; BNIS_vid=vid_val"
+    )
+    assert parsed["MoodleSession"] == "ms_val_123"
+    assert parsed["BNES_MoodleSession"] == "bnes_val"
+    assert parsed["BNIS_vid"] == "vid_val"
+
+
+def test_cookie_import_new_user_persists_matching_username(
+    isolated_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import config
+    from handlers.auth import _apply_and_verify_cookies
+
+    owner_id = int(config.OWNER_TELEGRAM_ID)
+
+    def _ok_keepalive(self):
+        self.logged_in = True
+        self.session_expired = False
+        self.waf_blocked = False
+        self.user_id = "777"
+        self.full_name = "طالب تجريبي"
+        self.sesskey = "sk777"
+        return True
+
+    monkeypatch.setattr(LMSScraper, "keep_session_alive", _ok_keepalive)
+
+    wait_msg = MagicMock()
+    wait_msg.edit_text = MagicMock(side_effect=lambda *a, **kw: asyncio.sleep(0))
+
+    reply_msg = MagicMock()
+    reply_msg.reply_text = MagicMock(side_effect=lambda *a, **kw: asyncio.sleep(0, result=wait_msg))
+
+    update = MagicMock()
+    update.effective_user.id = owner_id
+    update.message = reply_msg
+    update.effective_message = reply_msg
+    update.get_bot.return_value = MagicMock()
+
+    ctx = MagicMock()
+    ctx.application.bot_data = {}
+
+    asyncio.run(_apply_and_verify_cookies(update, ctx, "MoodleSession=tok_new_user_12345"))
+
+    saved_user = db.get_user(owner_id)
+    assert saved_user is not None
+    assert saved_user["lms_username"] == "student_777"
+
+    saved_session = db.load_lms_session(owner_id)
+    assert saved_session is not None
+    assert saved_session["username"] == "student_777"
+
+    # Restoring into a fresh scraper for this user must succeed
+    restored = LMSScraper(saved_user["lms_username"], saved_user["lms_password"])
+    assert restored.restore_session_state(saved_session) is True
+    assert restored.session.cookies.get("MoodleSession") == "tok_new_user_12345"
+    restored.close()
+
+
+def test_cookie_import_reports_waf_block_clearly(
+    isolated_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import config
+    from handlers.auth import _apply_and_verify_cookies
+
+    owner_id = int(config.OWNER_TELEGRAM_ID)
+
+    def _waf_keepalive(self):
+        self.logged_in = False
+        self.waf_blocked = True
+        self.session_expired = False
+        self.error_message = "WAF CAPTCHA"
+        return False
+
+    monkeypatch.setattr(LMSScraper, "keep_session_alive", _waf_keepalive)
+
+    edited_texts: list[str] = []
+    wait_msg = MagicMock()
+
+    async def _edit_text(text, **kwargs):
+        edited_texts.append(text)
+
+    wait_msg.edit_text = _edit_text
+
+    reply_msg = MagicMock()
+    reply_msg.reply_text = MagicMock(side_effect=lambda *a, **kw: asyncio.sleep(0, result=wait_msg))
+
+    update = MagicMock()
+    update.effective_user.id = owner_id
+    update.message = reply_msg
+    update.effective_message = reply_msg
+
+    ctx = MagicMock()
+    ctx.application.bot_data = {}
+
+    asyncio.run(_apply_and_verify_cookies(update, ctx, "MoodleSession=tok_waf_12345"))
+    assert edited_texts
+    assert "WAF" in edited_texts[-1]
+    assert "BNES_" in edited_texts[-1]
+
+
+def test_ensure_logged_in_skips_password_login_for_cookie_only_user(
+    isolated_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import config
+
+    owner_id = int(config.OWNER_TELEGRAM_ID)
+    db.save_user(owner_id, "student_99", "", "99", "Cookie Student")
+    user = db.get_user(owner_id)
+
+    login_mock = MagicMock(return_value=False)
+    monkeypatch.setattr(LMSScraper, "login", login_mock)
+
+    engine = MonitorEngine(MagicMock())
+    scraper, err = asyncio.run(engine._ensure_logged_in(user, force_fresh=False, notify_on_invalid=False))
+    assert scraper is None
+    assert err and "/cookie" in err
+    assert login_mock.call_count == 0
+    assert owner_id in engine._auth_required
+
+
+def test_check_user_preserves_session_when_zero_courses(isolated_db: Path) -> None:
+    import config
+
+    owner_id = int(config.OWNER_TELEGRAM_ID)
+    db.save_user(owner_id, "student_10", "", "10", "Zero Course Student")
+    db.set_monitoring(owner_id, True)
+    user = db.get_user(owner_id)
+
+    engine = MonitorEngine(MagicMock())
+    active_scraper = MagicMock()
+    active_scraper.logged_in = True
+    with engine._state_lock:
+        engine._sessions[owner_id] = ("student_10", "", active_scraper)
+
+    asyncio.run(engine._check_user(user))
+    assert engine.get_user_scraper(owner_id) is active_scraper
+
+
+def test_scheduled_keepalive_restores_persisted_session_after_restart(
+    isolated_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import config
+
+    owner_id = int(config.OWNER_TELEGRAM_ID)
+    db.save_user(owner_id, "student_55", "", "55", "Restart Student")
+    db.set_monitoring(owner_id, True)
+    db.save_lms_session(
+        owner_id,
+        {
+            "username": "student_55",
+            "cookies": [{"name": "MoodleSession", "value": "persisted_tok", "domain": "mulms.mutah.edu.jo", "path": "/"}],
+            "sesskey": "sk55",
+            "user_id": "55",
+            "full_name": "Restart Student",
+        },
+    )
+
+    keepalive_calls: list[str] = []
+
+    def _ok_keepalive(self):
+        keepalive_calls.append(self.session.cookies.get("MoodleSession") or "")
+        return True
+
+    monkeypatch.setattr(LMSScraper, "keep_session_alive", _ok_keepalive)
+
+    engine = MonitorEngine(MagicMock())
+    engine._running = True
+    # _sessions is empty (simulating fresh process start)
+    asyncio.run(engine._scheduled_keepalive())
+
+    assert keepalive_calls == ["persisted_tok"]
+    assert engine.get_user_scraper(owner_id) is not None
+
+
+def test_handle_check_session_reports_waf_without_double_request(
+    isolated_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import config
+    import handlers.auth as auth_mod
+
+    owner_id = int(config.OWNER_TELEGRAM_ID)
+    db.save_user(owner_id, "20240001", "pass", "42", "Student Ali")
+
+    active_scraper = MagicMock()
+    active_scraper.logged_in = True
+    active_scraper.waf_blocked = True
+    active_scraper.session_expired = False
+    active_scraper.keep_session_alive = MagicMock(return_value=False)
+
+    fake_engine = MagicMock()
+    fake_engine.get_user_scraper = MagicMock(return_value=active_scraper)
+
+    scraper_cls_spy = MagicMock()
+    monkeypatch.setattr(auth_mod, "LMSScraper", scraper_cls_spy)
+
+    sent: list[tuple[str, list]] = []
+
+    async def _fake_send(msg_obj, text, buttons=None, edit=False):
+        sent.append((text, buttons or []))
+
+    monkeypatch.setattr(auth_mod, "_send", _fake_send)
+
+    ctx = MagicMock()
+    ctx.bot_data = {"engine": fake_engine}
+
+    asyncio.run(auth_mod.handle_check_session(MagicMock(), owner_id, ctx, edit=True))
+    assert len(sent) == 1
+    assert "WAF" in sent[0][0]
+    assert scraper_cls_spy.call_count == 0
+
+
+
 

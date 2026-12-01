@@ -33,6 +33,7 @@ from handlers.views import (
     _render_courses,
     _render_grades_view,
 )
+from scraper.client import LMSAuthError, LMSWafError
 from telegram_utils import escape_html, safe_edit_message_text_html, send_html_message
 
 logger = logging.getLogger("bot.handlers.courses")
@@ -186,8 +187,35 @@ async def add_course_got_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
         ctx.user_data.clear()
         return ConversationHandler.END
 
+    fetch_err_text = None
+    fetch_err_kb = _back_kb("main_menu")
     try:
         result = await engine.run_with_user_scraper(tid, lambda sc: sc.get_course_info(course_id))
+    except LMSWafError as exc:
+        logger.warning("WAF blocked fetching course %s via MonitorEngine: %s", course_id, exc)
+        result = None
+        fetch_err_text = (
+            "🛡️ <b>جدار حماية موقع الجامعة (WAF) أوقف الطلب مؤقتاً!</b>\n\n"
+            f"📌 {escape_html(str(exc))}\n\n"
+            "👉 <b>الحل:</b> حدّث الجلسة عبر زر الكوكيز أدناه أو حاول مجدداً بعد بضع دقائق."
+        )
+        fetch_err_kb = [
+            [InlineKeyboardButton("🍪 تجديد الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")],
+            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu")],
+        ]
+    except LMSAuthError as exc:
+        logger.warning("Auth error fetching course %s via MonitorEngine: %s", course_id, exc)
+        result = None
+        fetch_err_text = (
+            "⚠️ <b>انتهت جلسة LMS أو تعذّر التحقق منها!</b>\n\n"
+            f"📌 {escape_html(str(exc))}\n\n"
+            "👉 <b>الحل:</b> جدّد الجلسة بالكوكيز أو أعد تسجيل الدخول ثم أعد إضافة المادة."
+        )
+        fetch_err_kb = [
+            [InlineKeyboardButton("🍪 تجديد الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")],
+            [InlineKeyboardButton("🔑 تسجيل الدخول مجدداً", callback_data="login_start")],
+            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu")],
+        ]
     except Exception as exc:
         logger.warning("Failed to fetch course %s via MonitorEngine: %s", course_id, exc)
         result = None
@@ -198,8 +226,8 @@ async def add_course_got_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
                 tg_bot,
                 chat_id=update.effective_chat.id,
                 message_id=mid,
-                text="❌ <b>فشل تسجيل الدخول إلى LMS.</b> حاول لاحقاً.",
-                reply_markup=InlineKeyboardMarkup(_back_kb("main_menu")),
+                text=fetch_err_text or "❌ <b>فشل تسجيل الدخول إلى LMS.</b> حاول لاحقاً.",
+                reply_markup=InlineKeyboardMarkup(fetch_err_kb),
                 on_forbidden=_on_telegram_forbidden,
             )
         except Exception as exc:
@@ -313,14 +341,39 @@ async def _fetch_show_course(
         await send_fn(msg_obj, "❌ <b>محرك المراقبة غير متاح حالياً.</b>", _back_kb("my_courses"), edit=True)
         return
 
+    fetch_err_text = None
+    fetch_err_kb = _back_kb("my_courses")
     try:
         result = await engine.run_with_user_scraper(tid, lambda sc: sc.get_course_info(course_id))
+    except LMSWafError as exc:
+        logger.warning("WAF blocked fetching course %s via MonitorEngine: %s", course_id, exc)
+        result = None
+        fetch_err_text = (
+            "🛡️ <b>جدار حماية الجامعة (WAF) أوقف الطلب مؤقتاً!</b>\n\n"
+            f"📌 {escape_html(str(exc))}"
+        )
+        fetch_err_kb = [
+            [InlineKeyboardButton("🍪 تجديد الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")],
+            [InlineKeyboardButton("🔙 رجوع للمواد", callback_data="my_courses")],
+        ]
+    except LMSAuthError as exc:
+        logger.warning("Auth error fetching course %s via MonitorEngine: %s", course_id, exc)
+        result = None
+        fetch_err_text = (
+            "⚠️ <b>انتهت جلسة LMS!</b>\n\n"
+            f"📌 {escape_html(str(exc))}"
+        )
+        fetch_err_kb = [
+            [InlineKeyboardButton("🍪 تجديد الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")],
+            [InlineKeyboardButton("🔑 تسجيل الدخول مجدداً", callback_data="login_start")],
+            [InlineKeyboardButton("🔙 رجوع للمواد", callback_data="my_courses")],
+        ]
     except Exception as exc:
         logger.warning("Failed to fetch course %s via MonitorEngine: %s", course_id, exc)
         result = None
 
     if result is None:
-        await send_fn(msg_obj, "❌ <b>فشل تسجيل الدخول.</b>", _back_kb("my_courses"), edit=True)
+        await send_fn(msg_obj, fetch_err_text or "❌ <b>فشل تسجيل الدخول.</b>", fetch_err_kb, edit=True)
         return
 
     course_name, content = result
@@ -550,17 +603,20 @@ async def handle_check_now(
         result = f"🔔 تم إرسال <b>{count}</b> إشعار جديد!" if count > 0 else "😴 لا يوجد محتوى جديد حالياً."
         if status != "ok":
             result += f"\n\n⚠️ {escape_html(status)}"
+        kb = [
+            [InlineKeyboardButton("⚡ فحص مجدداً", callback_data="check_now")],
+            [
+                InlineKeyboardButton("📚 موادي المسجلة", callback_data="my_courses"),
+                InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu"),
+            ],
+        ]
+        if status != "ok":
+            kb.insert(0, [InlineKeyboardButton("🍪 تجديد الجلسة بالكوكيز (تجاوز WAF)", callback_data="cookie_start")])
         await send_fn(
             msg_obj,
             f"{'✅' if status == 'ok' else '⚠️'} "
             f"<b>{'اكتمل الفحص' if status == 'ok' else 'الفحص غير مكتمل'}</b>\n\n{result}",
-            [
-                [InlineKeyboardButton("⚡ فحص مجدداً", callback_data="check_now")],
-                [
-                    InlineKeyboardButton("📚 موادي المسجلة", callback_data="my_courses"),
-                    InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="main_menu"),
-                ],
-            ],
+            kb,
             edit=True,
         )
 

@@ -339,6 +339,8 @@ class LMSScraper:
     def keep_session_alive(self) -> bool:
         """Make a lightweight authenticated request to keep an active monitor session warm."""
         resp = None
+        with self._state_lock:
+            self.error_message = None
         try:
             resp = self.authenticated_get(resolve_lms_url("my/"), timeout=15)
             resp.raise_for_status()
@@ -361,15 +363,19 @@ class LMSScraper:
                     self.session_expired = False
                     self.waf_blocked = False
                     self.last_fetch_ok = True
-                self._extract_user_info(soup, resp_text)
+                    needs_info = not (self.full_name and self.sesskey and self.user_id)
+                if needs_info:
+                    self._extract_user_info(soup, resp_text)
                 return True
             with self._state_lock:
                 self.logged_in = False
                 self.session_expired = True
+                self.error_message = "انتهت جلسة LMS؛ يرجى تسجيل الدخول أو تحديث الكوكيز"
             return False
         except Exception as exc:
             with self._state_lock:
                 self.last_fetch_ok = False
+                self.error_message = str(exc) or self.error_message
             logger.warning("LMS keepalive failed: %s", exc)
             return False
         finally:
@@ -428,7 +434,9 @@ class LMSScraper:
         """Restore persisted LMS cookies and session metadata for the matching username."""
         if not isinstance(state, dict):
             return False
-        if state.get("username") != self.username:
+        state_username = str(state.get("username") or "").strip()
+        self_username = str(self.username or "").strip()
+        if state_username and self_username and state_username != self_username:
             return False
         raw_cookies = state.get("cookies")
         if not isinstance(raw_cookies, list) or not raw_cookies:
