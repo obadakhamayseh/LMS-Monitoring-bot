@@ -50,4 +50,4 @@ jobs:
         run: |
           ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
           export ENCRYPTION_KEY
-          pytest -v
+          python -m pytest -v
